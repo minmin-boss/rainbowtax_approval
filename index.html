@@ -120,6 +120,12 @@ table.tbl{width:100%;border-collapse:collapse;font-size:13.5px}
 .chip.approved{background:var(--green-weak);color:var(--green)}
 .chip.rejected,.chip.withdrawn{background:var(--red-weak);color:var(--red)}
 .chip.archived{background:#f2f4f7;color:#475467}
+.chip.deleted{background:#f2f4f7;color:#98a2b3;text-decoration:line-through}
+.noti-btn{margin-top:8px;font-size:12px}
+.tbl td.num,.tbl th.num{text-align:right;font-variant-numeric:tabular-nums}
+.tbl tr.sum td{background:#f9fafb;font-weight:700}
+.tbl tr.row.on td{background:var(--primary-weak)}
+.big-n{font-weight:800;color:var(--navy)}
 .chip.due{background:var(--amber-weak);color:var(--amber)}
 .filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .filters input,.filters select{border:1px solid #d0d5dd;border-radius:8px;padding:7px 10px;background:#fff}
@@ -306,7 +312,7 @@ const KINDS = ['기장','신고대리'];
 const CATS = [ { k:'return', label:'신고서' }, { k:'hometax', label:'홈택스자료' }, { k:'etc', label:'기타서류' } ];
 const catOf = f => CATS.some(c => c.k === f.cat) ? f.cat : 'etc';
 const ROLES = { admin:'관리자', manager:'팀장', staff:'팀원' };
-const STATUS = { pending:'진행중', approved:'결재완료', rejected:'수정 필요', withdrawn:'회수', archived:'보관완료' };
+const STATUS = { pending:'진행중', approved:'결재완료', rejected:'수정 필요', withdrawn:'회수', archived:'보관완료', deleted:'삭제됨' };
 const isMgr = u => !!u && (u.role === 'admin' || u.role === 'manager');   // 팀장도 관리자 권한
 const MAX_FILE = 20 * 1024 * 1024;
 const CHUNK = 900 * 1024;   // Firestore 문서 1MB 한도 안쪽으로 나눠 저장
@@ -538,6 +544,23 @@ async function makeFirebaseApi(){
       }
       return fails;
     },
+    // 실시간 반영: 문서가 바뀌면 cb(목록)을 다시 호출. 반환값은 구독 해제 함수
+    watchDocs(me, cb, onErr){
+      const col = F.collection(db,'docs');
+      const qs = isMgr(me) ? [col] : [
+        F.query(col, F.where('drafterUid','==',me.uid)),
+        F.query(col, F.where('approverUids','array-contains',me.uid)),
+        F.query(col, F.where('status','==','archived'))
+      ];
+      const parts = qs.map(() => null);
+      const emit = () => {
+        if(parts.some(p => p === null)) return;
+        const m = new Map(); parts.forEach(p => p.forEach(d => m.set(d.id, d))); cb([...m.values()]);
+      };
+      const uns = qs.map((q, i) => F.onSnapshot(q, s => { parts[i] = s.docs.map(d => ({ id:d.id, ...d.data() })); emit(); }, e => onErr?.(e)));
+      return () => uns.forEach(u => u());
+    },
+    // 영구 삭제 (첨부파일 조각까지) — 휴지통에서 관리자만
     async deleteDoc(id){
       const snap = await F.getDocs(chunkCol(id));
       for(let i = 0; i < snap.docs.length; i += 400){
@@ -563,7 +586,8 @@ function makeDemoApi(){
   let st = null;
   try{ st = JSON.parse(localStorage.getItem(KEY) || 'null'); }catch{}
   if(!st) st = demoSeed();
-  const save = () => { try{ localStorage.setItem(KEY, JSON.stringify(st)); }catch{} };
+  const watchers = new Set();
+  const save = () => { try{ localStorage.setItem(KEY, JSON.stringify(st)); }catch{} watchers.forEach(f => setTimeout(f, 0)); };
   save();
   st.docs.forEach(d => (d.files||[]).forEach(f => { if(f.seedText) blobs.set(f.path, new Blob([f.seedText], {type:f.type || 'text/plain'})); }));
   let cb = () => {};
@@ -611,6 +635,13 @@ function makeDemoApi(){
     fileBlob,
     async fileUrl(f){ return URL.createObjectURL(await fileBlob(f)); },
     async deleteFiles(files){ files.forEach(f => blobs.delete(f.path)); return []; },
+    watchDocs(me, cb){
+      const h = e => { if(e.key !== KEY) return; try{ st = JSON.parse(e.newValue || 'null') || st; }catch{} api.listDocs(me).then(cb); };
+      const local = () => api.listDocs(me).then(cb);
+      window.addEventListener('storage', h);   // 다른 탭에서 바뀐 내용 반영
+      watchers.add(local);                     // 이 탭에서 바꾼 내용 반영
+      return () => { window.removeEventListener('storage', h); watchers.delete(local); };
+    },
     async deleteDoc(id){
       const d = st.docs.find(x => x.id === id); if(!d) throw new Error('문서를 찾을 수 없습니다.');
       (d.files || []).forEach(f => blobs.delete(f.path));
@@ -679,7 +710,7 @@ const LISTS = {
   wait:   { title:'결재 대기', fn: d => myTurn(d) || (!isMgr(me) && d.drafterUid === me.uid && d.status === 'pending') },
   review: { title:'결재 검토', fn: d => needsFix(d) && (isMgr(me) || d.drafterUid === me.uid) },
   done:   { title:'결재 완료', fn: d => d.status === 'approved' && (isMgr(me) || d.drafterUid === me.uid || d.approverUids.includes(me.uid)) },
-  mine:   { title:'내가 올린 결재', fn: d => d.drafterUid === me.uid && d.status !== 'archived' }
+  mine:   { title:'내가 올린 결재', fn: d => d.drafterUid === me.uid && d.status !== 'archived' && d.status !== 'deleted' }
 };
 const userName = uid => users.find(u => u.uid === uid)?.name || '(알 수 없음)';
 const roleLabel = a => a.team || ROLES[a.role] || '';
@@ -693,23 +724,35 @@ function renderNav(){
     + item('wait','결재 대기', mgr ? c('wait') : docs.filter(myTurn).length || c('wait'), !mgr && !docs.filter(myTurn).length)
     + item('review','결재 검토', c('review'))
     + item('done','결재 완료')
-    + (mgr ? '' : item('mine','내가 올린 결재'))
+    + item('mine','내가 올린 결재', c('mine') && docs.filter(d => LISTS.mine.fn(d) && d.status === 'pending').length, true)
     + '<li class="grp">보관</li>'
-    + item('archive','공유폴더 보관함');
-  if(mgr) h += '<li class="grp">설정</li>' + item('line','결재선 설정') + item('members','구성원 관리');
+    + item('archive','공유폴더 보관함')
+    + (mgr ? item('trash','휴지통', docs.filter(d => d.status === 'deleted').length, true) : '');
+  if(mgr) h += '<li class="grp">통계</li>' + item('stats','팀원별 실적')
+             + '<li class="grp">설정</li>' + item('line','결재선 설정') + item('members','구성원 관리');
   $('#nav').innerHTML = h;
-  $('#meBox').innerHTML = `<b>${esc(me.name)}</b> · ${esc(ROLES[me.role]||me.role)}<br><span class="muted">${esc(me.team||'')}</span>`;
+  const np = notiPerm();
+  const notiUi = np === 'default' ? `<br><button class="link noti-btn" id="notiBtn">🔔 내 차례 알림 켜기</button>`
+               : np === 'denied' ? `<br><span class="muted noti-btn">알림이 차단됨 (브라우저 주소창 왼쪽 자물쇠에서 허용)</span>` : '';
+  $('#meBox').innerHTML = `<b>${esc(me.name)}</b> · ${esc(ROLES[me.role]||me.role)}<br><span class="muted">${esc(me.team||'')}</span>${notiUi}`;
+  $('#notiBtn') && ($('#notiBtn').onclick = async () => {
+    try{ await Notification.requestPermission(); }catch{}
+    if(notiPerm() === 'granted') toast('알림을 켰습니다. 이 탭이 열려 있으면 결재 차례가 왔을 때 알려드려요.');
+    renderNav();
+  });
 }
 
 function render(){
   renderNav();
-  const titles = { dashboard:'대시보드', draft:'결재 올리기', line:'결재선 설정', archive:'공유폴더 보관함', members:'구성원 관리' };
+  const titles = { dashboard:'대시보드', draft:'결재 올리기', line:'결재선 설정', archive:'공유폴더 보관함', members:'구성원 관리', trash:'휴지통', stats:'팀원별 실적' };
   $('#viewTitle').textContent = titles[view] || LISTS[view]?.title || '';
   const v = $('#view');
   if(view === 'dashboard') v.innerHTML = viewDashboard();
   else if(view === 'draft') { v.innerHTML = viewDraft(); bindDraft(); }
   else if(view === 'line') { v.innerHTML = isMgr(me) ? viewLine() : '<div class="empty">관리자만 볼 수 있습니다.</div>'; }
   else if(view === 'archive') { v.innerHTML = viewArchive(); }
+  else if(view === 'stats') { v.innerHTML = isMgr(me) ? viewStats() : '<div class="empty">팀장·관리자만 볼 수 있습니다.</div>'; }
+  else if(view === 'trash') { v.innerHTML = isMgr(me) ? viewTrash() : '<div class="empty">관리자만 볼 수 있습니다.</div>'; }
   else if(view === 'members') { v.innerHTML = isMgr(me) ? viewMembers() : '<div class="empty">관리자만 볼 수 있습니다.</div>'; }
   else if(LISTS[view]) v.innerHTML = viewList(view);
   else { view = 'dashboard'; v.innerHTML = viewDashboard(); }
@@ -725,12 +768,128 @@ async function go(v){
 
 async function refresh(silent){
   try{
-    [users, docs, approvalLine] = await Promise.all([api.listUsers(), api.listDocs(me), api.getLine()]);
-    const fresh = users.find(u => u.uid === me.uid); if(fresh) me = { ...me, ...fresh };
-    docs.sort((a,b) => (b.createdAt||0) - (a.createdAt||0));
+    const needDocs = !watchUnsub || !silent;   // 실시간 구독 중이면 문서는 구독이 갱신
+    const [u, l, d] = await Promise.all([api.listUsers(), api.getLine(), needDocs ? api.listDocs(me) : null]);
+    users = u; approvalLine = l;
+    const fresh = users.find(x => x.uid === me.uid); if(fresh) me = { ...me, ...fresh };
+    if(d){ docs = d.sort((a,b) => (b.createdAt||0) - (a.createdAt||0)); checkAttention(); }
     if(view !== 'draft') render(); else renderNav();
     if(!silent) toast('새로고침했습니다.');
   }catch(e){ console.error(e); toast(errMsg(e), true); }
+}
+
+/* ---------- 실시간 반영 & 알림 ---------- */
+let watchUnsub = null, attention = null, pendingRender = false;
+const BASE_TITLE = document.title;
+const notiPerm = () => ('Notification' in window) ? Notification.permission : 'unsupported';
+const DOC_VIEWS = v => v === 'dashboard' || v === 'archive' || v === 'trash' || v === 'stats' || !!LISTS[v];
+const typingInView = () => { const a = document.activeElement; return !!a && $('#view').contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName); };
+// 나에게 할 일이 생긴 문서: 내가 결재할 차례 + 내가 올렸는데 수정 요청 받은 문서
+const needsMe = d => myTurn(d) || (d.drafterUid === me.uid && d.status === 'rejected' && !d.redraftedTo);
+
+function checkAttention(){
+  const now = new Map(docs.filter(needsMe).map(d => [d.id, d]));
+  if(attention){
+    for(const [id, d] of now){
+      if(attention.has(id)) continue;
+      const msg = myTurn(d) ? `결재할 문서가 왔습니다: ${d.title} (${d.client})` : `수정 요청을 받았습니다: ${d.title} (${d.client})`;
+      toast(msg);
+      if(notiPerm() === 'granted'){
+        try{
+          const n = new Notification(BASE_TITLE, { body:msg, tag:id });
+          n.onclick = () => { window.focus(); openDoc(id); n.close(); };
+        }catch(e){ console.error(e); }
+      }
+    }
+  }
+  attention = new Set(now.keys());
+  document.title = now.size ? `(${now.size}) ${BASE_TITLE}` : BASE_TITLE;
+}
+function onDocsChanged(list){
+  docs = list.sort((a,b) => (b.createdAt||0) - (a.createdAt||0));
+  checkAttention();
+  if(DOC_VIEWS(view) && !typingInView()) render();
+  else { renderNav(); if(DOC_VIEWS(view)) pendingRender = true; }   // 입력 중이면 끝난 뒤 다시 그림
+}
+function startWatch(){
+  watchUnsub?.();
+  watchUnsub = api.watchDocs(me, onDocsChanged, e => { console.error(e); toast('실시간 반영이 끊겼습니다. 새로고침해 주세요. ' + errMsg(e), true); });
+}
+function stopWatch(){ watchUnsub?.(); watchUnsub = null; attention = null; pendingRender = false; document.title = BASE_TITLE; }
+document.addEventListener('focusout', () => setTimeout(() => {
+  if(pendingRender && !typingInView()){ pendingRender = false; if(DOC_VIEWS(view)) render(); }
+}, 0));
+
+/* ---------- 팀원별 실적 (팀장·관리자) ---------- */
+// 결재완료 = 결재완료 상태 + 결재완료 후 공유폴더에 보관한 문서. 날짜는 최종 결재일(completedAt) 기준, 기안자별로 셉니다.
+const statsF = { y:String(new Date().getFullYear()), m:'', team:'', uid:'' };
+const isApprovedDoc = d => d.status === 'approved' || (d.status === 'archived' && d.prevStatus === 'approved');
+const inPeriod = d => { const s = fmtDate(d.completedAt); return s.startsWith(statsF.y + (statsF.m ? '-' + p2(+statsF.m) : '')); };
+function statsRows(){
+  const approved = docs.filter(isApprovedDoc);
+  const people = new Map();
+  users.forEach(u => people.set(u.uid, { uid:u.uid, name:u.name, team:u.team||'', active:u.active !== false }));
+  docs.forEach(d => { if(!people.has(d.drafterUid)) people.set(d.drafterUid, { uid:d.drafterUid, name:d.drafterName, team:d.drafterTeam||'', active:false }); });
+  return [...people.values()].filter(p => !statsF.team || p.team === statsF.team).map(p => {
+    const mine = approved.filter(d => d.drafterUid === p.uid);
+    const per = mine.filter(inPeriod);
+    const byType = Object.fromEntries(TAX_TYPES.map(t => [t, per.filter(d => (TAX_TYPES.includes(d.taxType) ? d.taxType : '기타') === t).length]));
+    return { ...p, period:per.length, byType, total:mine.length,
+      pending: docs.filter(d => d.drafterUid === p.uid && d.status === 'pending').length,
+      fix: docs.filter(d => d.drafterUid === p.uid && needsFix(d)).length, docs:per };
+  }).filter(r => r.active || r.total || r.pending || r.fix)
+    .sort((a,b) => b.period - a.period || b.total - a.total || a.name.localeCompare(b.name));
+}
+function periodLabel(){ return statsF.m ? `${statsF.y}년 ${+statsF.m}월` : `${statsF.y}년`; }
+function viewStats(){
+  const years = [...new Set([String(new Date().getFullYear()), ...docs.filter(isApprovedDoc).map(d => fmtDate(d.completedAt).slice(0,4)).filter(Boolean)])].sort().reverse();
+  const teams = [...new Set(users.map(u => u.team).filter(Boolean))].sort();
+  const rows = statsRows();
+  const sum = k => rows.reduce((s,r) => s + (typeof k === 'function' ? k(r) : r[k]), 0);
+  const sel = rows.find(r => r.uid === statsF.uid);
+  return `
+  <div class="panel">
+    <div class="panel-h">
+      <div class="filters">
+        <select id="sY">${years.map(y => `<option value="${y}" ${statsF.y===y?'selected':''}>${y}년</option>`).join('')}</select>
+        <select id="sM"><option value="">연간 전체</option>${Array.from({length:12},(_,i)=>i+1).map(m => `<option value="${m}" ${+statsF.m===m?'selected':''}>${m}월</option>`).join('')}</select>
+        <select id="sT"><option value="">소속 전체</option>${teams.map(t => `<option ${statsF.team===t?'selected':''}>${esc(t)}</option>`).join('')}</select>
+        <span class="muted">최종 결재일 기준 · 기안자별</span>
+      </div>
+      <button class="btn sm" id="sCsv">엑셀(CSV) 내려받기</button>
+    </div>
+    ${rows.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr>
+      <th>팀원</th><th>소속</th><th class="num">${periodLabel()} 결재완료</th>${TAX_TYPES.map(t => `<th class="num">${TAX_SHORT[t]}</th>`).join('')}
+      <th class="num">누계(전체 기간)</th><th class="num">진행중</th><th class="num">수정 필요</th></tr></thead><tbody>
+    ${rows.map(r => `<tr class="row ${r.uid===statsF.uid?'on':''}" data-statsu="${esc(r.uid)}">
+      <td class="nowrap"><b>${esc(r.name)}</b>${r.active ? '' : ' <span class="muted">(사용중지)</span>'}</td><td class="nowrap muted">${esc(r.team)}</td>
+      <td class="num"><span class="big-n">${r.period}</span></td>${TAX_TYPES.map(t => `<td class="num">${r.byType[t] || '<span class="muted">0</span>'}</td>`).join('')}
+      <td class="num">${r.total}</td><td class="num">${r.pending || '<span class="muted">0</span>'}</td><td class="num">${r.fix ? `<span style="color:var(--red)">${r.fix}</span>` : '<span class="muted">0</span>'}</td>
+    </tr>`).join('')}
+    <tr class="sum"><td>합계</td><td></td><td class="num">${sum('period')}</td>${TAX_TYPES.map(t => `<td class="num">${sum(r => r.byType[t])}</td>`).join('')}
+      <td class="num">${sum('total')}</td><td class="num">${sum('pending')}</td><td class="num">${sum('fix')}</td></tr>
+    </tbody></table></div>` : '<div class="empty">해당하는 팀원이 없습니다.</div>'}
+  </div>
+  ${sel ? `<div class="panel"><div class="panel-h"><h3>${esc(sel.name)} · ${periodLabel()} 결재완료 ${sel.docs.length}건</h3><button class="link" data-statsu="">닫기</button></div>
+    ${table([...sel.docs].sort((a,b) => (b.completedAt||0) - (a.completedAt||0)))}</div>`
+    : rows.length ? '<p class="muted" style="font-size:13px">팀원 줄을 누르면 해당 기간에 결재완료된 문서 목록이 나옵니다.</p>' : ''}`;
+}
+function statsCsv(){
+  const rows = statsRows();
+  const q = v => `"${String(v ?? '').replace(/"/g,'""')}"`;
+  const head = ['팀원','소속',`${periodLabel()} 결재완료`, ...TAX_TYPES.map(t => TAX_SHORT[t]), '누계(전체 기간)','진행중','수정 필요'];
+  const lines = [head, ...rows.map(r => [r.name, r.team, r.period, ...TAX_TYPES.map(t => r.byType[t]), r.total, r.pending, r.fix])];
+  const blob = new Blob(['﻿' + lines.map(l => l.map(q).join(',')).join('\r\n')], { type:'text/csv;charset=utf-8' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = `팀원별 결재실적 ${periodLabel()}${statsF.team ? ' ' + statsF.team : ''}.csv`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+/* ---------- 휴지통 (관리자) ---------- */
+function viewTrash(){
+  const list = docs.filter(d => d.status === 'deleted').sort((a,b) => (b.deletedAt||0) - (a.deletedAt||0));
+  return `<div class="note" style="margin-bottom:14px">삭제한 결재는 여기에 남습니다. 문서를 열어 <b>복원</b>하거나 <b>영구 삭제</b>할 수 있어요. 영구 삭제하면 첨부파일과 이력이 모두 지워집니다.</div>
+  <div class="panel"><div class="panel-h"><h3>삭제된 결재 ${list.length}건</h3></div>${table(list)}</div>`;
 }
 
 /* ---------- 대시보드 ---------- */
@@ -754,7 +913,7 @@ function viewDashboard(){
     ${panel('결재 대기', wait, 'wait')}
     ${panel('신고기한 7일 이내인 미결 문서 (전체)', urgent)}`;
   }
-  const mine = docs.filter(d => d.drafterUid === me.uid);
+  const mine = docs.filter(d => d.drafterUid === me.uid && d.status !== 'deleted');
   const prog = mine.filter(d => d.status === 'pending');
   const fix = docs.filter(LISTS.review.fn);
   const turn = docs.filter(myTurn);
@@ -797,6 +956,7 @@ function statusCell(d){
     return `<span class="chip pending">${i+1}/${n} ${esc(d.approvers[i]?.name||'')}</span>`;
   }
   if(d.status === 'archived') return `<span class="chip archived">보관(${STATUS[d.prevStatus]||''})</span>`;
+  if(d.status === 'deleted') return `<span class="chip deleted">삭제됨(${STATUS[d.deletedFrom]||''})</span>`;
   return `<span class="chip ${d.status}">${STATUS[d.status]}</span>`;
 }
 function dueCell(d){
@@ -948,7 +1108,7 @@ async function submitDraft(){
     const newId = await api.createDoc(data, ordered, p => prog.firstElementChild.style.width = Math.round(p*100)+'%');
     if(d.fromId) await api.mutateDoc(d.fromId, x => { x.redraftedTo = newId; return x; }).catch(e => console.error(e));
     draft = null; toast('결재를 올렸습니다.');
-    await refresh(true); go(isMgr(me) ? 'dashboard' : 'mine');
+    await refresh(true); go('mine');
   }catch(e){ console.error(e); toast(errMsg(e), true); btn.disabled = false; btn.textContent = '결재 올리기'; }
 }
 
@@ -978,6 +1138,7 @@ function openDoc(id){
   const canRedraft = isDrafter && needsFix(d);
   const canJeon = turn && isMgr(me) && d.currentIndex < d.approvers.length - 1;
   const canDelete = canDeleteDoc(d);
+  const inTrash = d.status === 'deleted' && isMgr(me);
   const files = d.files || [];
   $('#modalRoot').innerHTML = `
   <div class="modal-bg" id="mbg"><div class="modal">
@@ -1011,6 +1172,10 @@ function openDoc(id){
           ${canJeon ? `<button class="btn" id="jeonBtn" title="남은 결재를 생략하고 완료 처리">전결</button>` : ''}
           <button class="btn primary" id="okBtn">승인</button>
         </div></div>` : ''}
+      ${d.status === 'deleted' ? `<div class="note" style="margin-top:16px">${esc(d.deletedBy||'')}님이 ${fmtDT(d.deletedAt)}에 삭제한 문서입니다.</div>` : ''}
+      ${inTrash ? `<div class="act-row" style="margin-top:12px">
+        <button class="btn danger" id="purgeBtn" style="margin-right:auto">영구 삭제</button>
+        <button class="btn primary" id="restoreBtn">복원</button></div>` : ''}
       ${canWithdraw || canRedraft || canDelete ? `<div class="act-row" style="margin-top:16px">
         ${canDelete ? `<button class="btn danger" id="delBtn" style="margin-right:auto">삭제</button>` : ''}
         ${canWithdraw ? `<button class="btn danger" id="wdBtn">회수</button>` : ''}
@@ -1050,21 +1215,48 @@ function openDoc(id){
   if(canWithdraw) $('#wdBtn').onclick = async () => { if(await ask('결재를 회수할까요? 회수 후 수정해서 다시 올릴 수 있습니다.', '회수', true)) act(x => applyWithdraw(x), '회수했습니다.'); };
   if(canRedraft) $('#rdBtn').onclick = () => { close(); draft = newDraft(d); view = 'draft'; render(); };
   if(canDelete) $('#delBtn').onclick = async () => {
-    if(!await ask(`「${d.title}」 결재를 삭제할까요? 첨부파일과 결재 이력이 모두 지워지고 되돌릴 수 없습니다.`, '삭제', true)) return;
+    const msg = `「${d.title}」 결재를 삭제할까요?` + (isMgr(me) ? '\n휴지통으로 옮겨지고, 휴지통에서 복원할 수 있습니다.' : '\n삭제 후 되돌리려면 팀장·관리자에게 복원을 요청하세요.');
+    if(!await ask(msg, '삭제', true)) return;
     try{ await deleteApproval(d); toast('삭제했습니다.'); close(); await refresh(true); }
     catch(e){ console.error(e); toast(errMsg(e), true); }
   };
+  if(inTrash){
+    $('#restoreBtn').onclick = async () => {
+      try{ await restoreApproval(d); toast('복원했습니다.'); close(); await refresh(true); }
+      catch(e){ console.error(e); toast(errMsg(e), true); }
+    };
+    $('#purgeBtn').onclick = async () => {
+      if(!await ask(`「${d.title}」을 영구 삭제할까요?\n첨부파일과 결재 이력이 모두 지워지고 되돌릴 수 없습니다.`, '영구 삭제', true)) return;
+      try{ await api.deleteDoc(d.id); toast('영구 삭제했습니다.'); close(); await refresh(true); }
+      catch(e){ console.error(e); toast(errMsg(e), true); }
+    };
+  }
 }
 
-// 결재완료·보관완료가 아닌 문서는 기안자 본인 또는 팀장·관리자가 삭제할 수 있음
+// 결재완료·보관완료가 아닌 문서는 기안자 본인 또는 팀장·관리자가 삭제(휴지통으로 이동)할 수 있음
 function canDeleteDoc(d){
-  return d.status !== 'approved' && d.status !== 'archived' && (d.drafterUid === me.uid || isMgr(me));
+  return ['pending','rejected','withdrawn'].includes(d.status) && (d.drafterUid === me.uid || isMgr(me));
 }
 async function deleteApproval(d){
-  if(!canDeleteDoc(d)) throw new Error('결재완료된 문서는 삭제할 수 없습니다.');
-  await api.deleteDoc(d.id);
+  await api.mutateDoc(d.id, x => {
+    if(!canDeleteDoc(x)) throw new Error('결재완료된 문서는 삭제할 수 없습니다.');
+    const now = Date.now();
+    x.deletedFrom = x.status; x.status = 'deleted'; x.deletedAt = now; x.deletedBy = me.name; x.deletedByUid = me.uid;
+    x.history = [...(x.history || []), { at:now, uid:me.uid, name:me.name, action:'삭제', comment:'' }];
+    return x;
+  });
   // 재기안 문서를 지우면 원래 문서가 다시 '결재 검토'에 보이도록 연결을 풀어줌
   if(d.redraftOf) await api.mutateDoc(d.redraftOf, x => { if(x.redraftedTo === d.id) delete x.redraftedTo; return x; }).catch(e => console.error(e));
+}
+async function restoreApproval(d){
+  await api.mutateDoc(d.id, x => {
+    if(x.status !== 'deleted' || !isMgr(me)) throw new Error('휴지통에 있는 문서만 복원할 수 있습니다.');
+    x.status = x.deletedFrom || 'withdrawn';
+    delete x.deletedFrom; delete x.deletedAt; delete x.deletedBy; delete x.deletedByUid;
+    x.history = [...(x.history || []), { at:Date.now(), uid:me.uid, name:me.name, action:'복원', comment:'' }];
+    return x;
+  });
+  if(d.redraftOf) await api.mutateDoc(d.redraftOf, x => { if(!x.redraftedTo) x.redraftedTo = d.id; return x; }).catch(e => console.error(e));
 }
 
 function applyApprove(d, comment, jeon){
@@ -1344,6 +1536,8 @@ document.addEventListener('click', async e => {
   const t = e.target.closest('button, tr, input');
   if(!t) return;
   if(t.dataset.go){ go(t.dataset.go); return; }
+  if(t.dataset.statsu !== undefined){ statsF.uid = statsF.uid === t.dataset.statsu ? '' : t.dataset.statsu; render(); return; }
+  if(t.id === 'sCsv') return statsCsv();
   if(t.dataset.mkpdf) return makePdf(t.dataset.mkpdf, t);
   if(t.dataset.uploaded) return markUploaded(t.dataset.uploaded);
   if(e.target.closest('[data-stop]')) return;
@@ -1366,6 +1560,9 @@ document.addEventListener('change', e => {
   if(t.classList.contains('chk')){ t.checked ? selected.add(t.dataset.id) : selected.delete(t.dataset.id); render(); }
   else if(t.id === 'chkAll'){ docs.filter(d => LISTS[view].fn(d) && myTurn(d)).forEach(d => t.checked ? selected.add(d.id) : selected.delete(d.id)); render(); }
   else if(t.id === 'ft'){ filt.type = t.value; render(); }
+  else if(t.id === 'sY'){ statsF.y = t.value; render(); }
+  else if(t.id === 'sM'){ statsF.m = t.value; render(); }
+  else if(t.id === 'sT'){ statsF.team = t.value; statsF.uid = ''; render(); }
   else if(t.dataset.mactive){ t.nextElementSibling.textContent = t.checked ? '사용' : '중지'; }
 });
 document.addEventListener('input', e => {
@@ -1409,12 +1606,13 @@ async function start(){
   catch(e){ console.error(e); document.body.innerHTML = `<p style="padding:30px">Firebase를 불러오지 못했습니다: ${esc(errMsg(e))}</p>`; return; }
   $('#demoStrip').hidden = !api.demo;
   api.onUser(async u => {
-    me = u;
+    me = u; stopWatch();
     if(!u){ $('#app').hidden = true; $('#login').hidden = false; $('#modalRoot').innerHTML = ''; renderLogin(); return; }
     if(!api.demo) api.denied = null;
     $('#login').hidden = true; $('#app').hidden = false;
     view = 'dashboard'; draft = null;
     await refresh(true);
+    startWatch();
   });
 }
 start();
