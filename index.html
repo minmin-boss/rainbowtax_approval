@@ -538,6 +538,13 @@ async function makeFirebaseApi(){
       }
       return fails;
     },
+    async deleteDoc(id){
+      const snap = await F.getDocs(chunkCol(id));
+      for(let i = 0; i < snap.docs.length; i += 400){
+        const b = F.writeBatch(db); snap.docs.slice(i, i+400).forEach(d => b.delete(d.ref)); await b.commit();
+      }
+      await F.deleteDoc(F.doc(db,'docs',id));
+    },
     async getLine(){
       const snap = await F.getDoc(F.doc(db,'settings','approvalLine'));
       return snap.exists() ? (snap.data().approvers || []) : [];
@@ -604,6 +611,11 @@ function makeDemoApi(){
     fileBlob,
     async fileUrl(f){ return URL.createObjectURL(await fileBlob(f)); },
     async deleteFiles(files){ files.forEach(f => blobs.delete(f.path)); return []; },
+    async deleteDoc(id){
+      const d = st.docs.find(x => x.id === id); if(!d) throw new Error('문서를 찾을 수 없습니다.');
+      (d.files || []).forEach(f => blobs.delete(f.path));
+      st.docs = st.docs.filter(x => x.id !== id); save();
+    },
     async getLine(){ return clone(st.line || []); },
     async setLine(approvers){ st.line = [...approvers]; save(); },
   };
@@ -965,6 +977,7 @@ function openDoc(id){
   const canWithdraw = isDrafter && d.status === 'pending' && d.currentIndex === 0;
   const canRedraft = isDrafter && needsFix(d);
   const canJeon = turn && isMgr(me) && d.currentIndex < d.approvers.length - 1;
+  const canDelete = canDeleteDoc(d);
   const files = d.files || [];
   $('#modalRoot').innerHTML = `
   <div class="modal-bg" id="mbg"><div class="modal">
@@ -998,7 +1011,8 @@ function openDoc(id){
           ${canJeon ? `<button class="btn" id="jeonBtn" title="남은 결재를 생략하고 완료 처리">전결</button>` : ''}
           <button class="btn primary" id="okBtn">승인</button>
         </div></div>` : ''}
-      ${canWithdraw || canRedraft ? `<div class="act-row" style="margin-top:16px">
+      ${canWithdraw || canRedraft || canDelete ? `<div class="act-row" style="margin-top:16px">
+        ${canDelete ? `<button class="btn danger" id="delBtn" style="margin-right:auto">삭제</button>` : ''}
         ${canWithdraw ? `<button class="btn danger" id="wdBtn">회수</button>` : ''}
         ${canRedraft ? `<button class="btn primary" id="rdBtn">수정해서 다시 올리기</button>` : ''}</div>` : ''}
 
@@ -1035,6 +1049,22 @@ function openDoc(id){
   }
   if(canWithdraw) $('#wdBtn').onclick = async () => { if(await ask('결재를 회수할까요? 회수 후 수정해서 다시 올릴 수 있습니다.', '회수', true)) act(x => applyWithdraw(x), '회수했습니다.'); };
   if(canRedraft) $('#rdBtn').onclick = () => { close(); draft = newDraft(d); view = 'draft'; render(); };
+  if(canDelete) $('#delBtn').onclick = async () => {
+    if(!await ask(`「${d.title}」 결재를 삭제할까요? 첨부파일과 결재 이력이 모두 지워지고 되돌릴 수 없습니다.`, '삭제', true)) return;
+    try{ await deleteApproval(d); toast('삭제했습니다.'); close(); await refresh(true); }
+    catch(e){ console.error(e); toast(errMsg(e), true); }
+  };
+}
+
+// 결재완료·보관완료가 아닌 문서는 기안자 본인 또는 팀장·관리자가 삭제할 수 있음
+function canDeleteDoc(d){
+  return d.status !== 'approved' && d.status !== 'archived' && (d.drafterUid === me.uid || isMgr(me));
+}
+async function deleteApproval(d){
+  if(!canDeleteDoc(d)) throw new Error('결재완료된 문서는 삭제할 수 없습니다.');
+  await api.deleteDoc(d.id);
+  // 재기안 문서를 지우면 원래 문서가 다시 '결재 검토'에 보이도록 연결을 풀어줌
+  if(d.redraftOf) await api.mutateDoc(d.redraftOf, x => { if(x.redraftedTo === d.id) delete x.redraftedTo; return x; }).catch(e => console.error(e));
 }
 
 function applyApprove(d, comment, jeon){
