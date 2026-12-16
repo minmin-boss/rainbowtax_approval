@@ -918,4 +918,947 @@ function viewDashboard(){
   const month = new Date(); const ym = `${month.getFullYear()}-${p2(month.getMonth()+1)}`;
   const thisMonth = d => d.status === 'approved' && fmtDate(d.completedAt).startsWith(ym);
   const card = (go, k, v, red) => `<button class="card" data-go="${go}"><div class="k">${k}</div><div class="v ${red && v ? 'red' : ''}">${v}</div></button>`;
-  const panel = (title, list, go
+  const panel = (title, list, go) => `<div class="panel"><div class="panel-h"><h3>${title}</h3>${go ? `<button class="link" data-go="${go}">전체 보기</button>` : ''}</div>${table(list.slice(0,8), { compact:true })}</div>`;
+  if(isMgr(me)){
+    const wait = docs.filter(myTurn);
+    const review = docs.filter(LISTS.review.fn);
+    const urgent = docs.filter(d => d.status === 'pending' && daysLeft(d.dueDate) !== null && daysLeft(d.dueDate) <= 7)
+                       .sort((a,b) => (a.dueDate||'').localeCompare(b.dueDate||''));
+    return `
+    <div class="cards">
+      ${card('wait', '내가 결재할 문서', wait.length, true)}
+      ${card('review', '수정 요청 후 재기안 대기', review.length)}
+      ${card('done', '이번 달 결재완료', docs.filter(thisMonth).length)}
+      ${card('wait', '신고기한 7일 이내 미결', urgent.length, true)}
+    </div>
+    ${panel('결재 대기', wait, 'wait')}
+    ${panel('신고기한 7일 이내인 미결 문서 (전체)', urgent)}`;
+  }
+  const mine = docs.filter(d => d.drafterUid === me.uid && d.status !== 'deleted');
+  const prog = mine.filter(d => d.status === 'pending');
+  const fix = docs.filter(LISTS.review.fn);
+  const turn = docs.filter(myTurn);
+  return `
+  <div class="cards">
+    ${card('wait', '결재 진행 중인 내 문서', prog.length)}
+    ${card('review', '수정이 필요한 문서', fix.length, true)}
+    ${card('done', '이번 달 결재완료', mine.filter(thisMonth).length)}
+    ${card('mine', '내가 올린 결재', mine.filter(d => d.status !== 'archived').length)}
+  </div>
+  ${turn.length ? panel('내가 결재할 문서', turn, 'wait') : ''}
+  ${panel('수정이 필요한 문서', fix, 'review')}
+  ${panel('결재 진행 중인 내 문서', prog, 'wait')}`;
+}
+
+/* ---------- 목록 ---------- */
+function viewList(k){
+  let list = docs.filter(LISTS[k].fn);
+  const q = filt.q.trim().toLowerCase();
+  if(q) list = list.filter(d => [d.title,d.client,d.docNo,d.drafterName,d.period].join(' ').toLowerCase().includes(q));
+  if(filt.type) list = list.filter(d => d.taxType === filt.type);
+  const batch = k === 'wait' && docs.some(myTurn);
+  return `
+  <div class="panel">
+    <div class="panel-h">
+      <div class="filters">
+        <input id="fq" placeholder="거래처·제목·문서번호 검색" value="${esc(filt.q)}">
+        <select id="ft"><option value="">세목 전체</option>${TAX_TYPES.map(t => `<option ${filt.type===t?'selected':''}>${t}</option>`).join('')}</select>
+        <span class="muted">${list.length}건</span>
+      </div>
+      ${batch ? `<div style="display:flex;gap:8px"><button class="btn primary sm" id="batchBtn" ${selected.size?'':'disabled'}>선택 문서 일괄 승인 (${selected.size})</button></div>` : ''}
+    </div>
+    ${table(list, { checkbox:batch })}
+  </div>`;
+}
+
+function statusCell(d){
+  if(d.status === 'pending'){
+    const n = d.approvers.length, i = d.currentIndex;
+    return `<span class="chip pending">${i+1}/${n} ${esc(d.approvers[i]?.name||'')}</span>`;
+  }
+  if(d.status === 'archived') return `<span class="chip archived">보관(${STATUS[d.prevStatus]||''})</span>`;
+  if(d.status === 'deleted') return `<span class="chip deleted">삭제됨(${STATUS[d.deletedFrom]||''})</span>`;
+  return `<span class="chip ${d.status}">${STATUS[d.status]}</span>`;
+}
+function dueCell(d){
+  if(!d.dueDate) return '<span class="muted">-</span>';
+  const n = daysLeft(d.dueDate);
+  const warn = d.status === 'pending' && n !== null && n <= 3;
+  return `<span class="nowrap">${esc(d.dueDate)}</span>${warn ? ` <span class="chip due">${n < 0 ? '기한경과' : 'D-'+n}</span>` : ''}`;
+}
+function table(list, opt={}){
+  if(!list.length) return `<div class="empty">문서가 없습니다.</div>`;
+  const all = opt.checkbox && list.filter(myTurn).length > 0 && list.filter(myTurn).every(d => selected.has(d.id));
+  return `<div class="tbl-wrap"><table class="tbl"><thead><tr>
+    ${opt.checkbox ? `<th style="width:34px"><input type="checkbox" id="chkAll" ${all?'checked':''}></th>` : ''}
+    <th>제목</th><th>거래처</th><th>세목</th>${opt.compact?'':'<th>귀속</th>'}<th>기안자</th><th>기안일</th><th>신고기한</th><th>상태</th>
+  </tr></thead><tbody>
+  ${list.map(d => `<tr class="row" data-open="${d.id}">
+    ${opt.checkbox ? `<td data-stop>${myTurn(d) ? `<input type="checkbox" class="chk" data-id="${d.id}" ${selected.has(d.id)?'checked':''}>` : ''}</td>` : ''}
+    <td class="tcell"><div class="title">${esc(d.title)}</div><div class="muted" style="font-size:12px">${d.kind ? esc(d.kind) + ' · ' : ''}${esc(d.docNo)} · 첨부 ${(d.files?.length ?? 0) || d.archived?.files?.length || 0}개</div></td>
+    <td class="nowrap">${esc(d.client)}</td><td class="nowrap">${esc(d.taxType)}</td>
+    ${opt.compact?'':`<td class="nowrap">${esc(d.period||'')}</td>`}
+    <td class="nowrap">${esc(d.drafterName)}</td><td class="nowrap">${fmtDate(d.createdAt)}</td>
+    <td>${dueCell(d)}</td><td>${statusCell(d)}</td>
+  </tr>`).join('')}
+  </tbody></table></div>`;
+}
+
+/* ---------- 결재 올리기 ---------- */
+function newDraft(from){
+  const d = { title:'', client:'', taxType:'부가가치세', kind:'기장', period:'', dueDate:'', memo:'', approvers:[], files:[], tab:'return', dirty:false, fromId:null, ck:{} };
+  if(from){
+    Object.assign(d, { title:from.title, client:from.client, taxType:TAX_TYPES.includes(from.taxType) ? from.taxType : '기타', kind:from.kind || '기장', period:from.period||'', dueDate:from.dueDate||'', memo:from.memo||'',
+      fromId:from.id });
+    if(from.checklist?.type) d.ck[from.checklist.type] = clone(from.checklist.v || {});
+  }
+  return d;
+}
+// 관리자가 정한 공통 결재선에서 기안자 본인과 사용중지된 사람을 뺀 순서
+const lineFor = who => approvalLine.filter(uid => uid !== who.uid && users.some(u => u.uid === uid && u.active !== false));
+// 제목 자동 생성: 부가세 → "26년 2기확정 부가세 신고서" / 종소세·법인세 → "25년 귀속 법인세 신고서"
+const YEARLY = ['종합소득세','법인세'];
+function autoTitle(){
+  const d = draft; let p = (d.period || '').trim();
+  if(YEARLY.includes(d.taxType) && p && !/귀속$/.test(p)) p += ' 귀속';
+  return [p, TAX_SHORT[d.taxType] || d.taxType].filter(Boolean).join(' ') + ' 신고서';
+}
+const periodHint = t => YEARLY.includes(t) ? '예: 25년' : '예: 26년 2기확정';
+
+function viewDraft(){
+  if(!draft) draft = newDraft();
+  const d = draft;
+  const myLine = lineFor(me);
+  return `
+  ${d.fromId ? `<div class="note" style="margin-bottom:14px">수정 요청·회수된 문서를 다시 올립니다. 첨부파일은 수정한 파일로 새로 올려주세요.</div>` : ''}
+  <div class="panel"><div class="panel-h"><h3>신고 정보</h3></div><div class="panel-b">
+    <div class="grid3">
+      <div class="field"><label>거래처 <span class="req">*</span></label><input id="dClient" value="${esc(d.client)}" placeholder="예: (주)한빛상사"></div>
+      <div class="field"><label>세목 <span class="req">*</span></label><select id="dType">${TAX_TYPES.map(t => `<option ${d.taxType===t?'selected':''}>${t}</option>`).join('')}</select></div>
+      <div class="field"><label>유형 <span class="req">*</span></label><select id="dKind">${KINDS.map(t => `<option ${d.kind===t?'selected':''}>${t}</option>`).join('')}</select></div>
+    </div>
+    <div class="grid3">
+      <div class="field"><label>귀속기간 <span class="req">*</span></label><input id="dPeriod" value="${esc(d.period)}" placeholder="${periodHint(d.taxType)}"></div>
+      <div class="field"><label>신고기한 <span class="req">*</span></label><input type="date" id="dDue" value="${esc(d.dueDate)}"></div>
+      <div class="field"><label>제목 <span class="muted" style="font-weight:500">(자동 생성)</span></label><input id="dTitle" value="${esc(autoTitle())}" readonly tabindex="-1" class="ro"></div>
+    </div>
+    <div class="field"><label>검토 요청 내용</label><textarea id="dMemo" rows="3" placeholder="결재자가 봐야 할 특이사항 (전기 대비 변동, 공제 적용 근거 등)">${esc(d.memo)}</textarea></div>
+  </div></div>
+
+  <div class="panel"><div class="panel-h"><h3>신고 체크리스트</h3><span class="muted">결재서 앞표지에 그대로 인쇄됩니다. 빈칸은 비워둔 채로 올려도 됩니다.</span></div>
+    <div class="panel-b ck-edit" id="ckBox">${ckEditHtml(d.taxType, d.ck[d.taxType] ||= {}, { client:d.client, drafter:me.name })}</div></div>
+
+  <div class="panel"><div class="panel-h"><h3>결재선</h3><span class="muted">관리자가 정한 결재선이 모든 신고서에 똑같이 적용됩니다.</span></div><div class="panel-b">
+    ${myLine.length ? `<div class="line-flow">
+      <span class="lf-step me"><small>담당자</small>${esc(me.name)}</span>
+      ${myLine.map((uid,i) => { const u = users.find(x => x.uid === uid); return `<span class="lf-arrow">›</span><span class="lf-step"><small>${i+1}차 · ${esc(roleLabel(u))}</small>${esc(u?.name)}</span>`; }).join('')}
+    </div>` : `<div class="deny" style="margin:0">아직 결재선이 없습니다. 관리자에게 <b>결재선 설정</b>을 요청하세요.</div>`}
+  </div></div>
+
+  <div class="panel"><div class="panel-h"><h3>첨부파일</h3><span class="muted">파일당 20MB · PDF 또는 사진(JPG·PNG, 자동으로 PDF 변환)</span></div>
+    <div class="tabs">${CATS.map(c => { const n = d.files.filter(f => f.cat === c.k).length; return `<button class="tab ${d.tab===c.k?'on':''}" data-dtab="${c.k}">${c.label}${c.k==='return' ? ' <span class="req">*</span>' : ''} <span class="tab-n">${n}</span></button>`; }).join('')}</div>
+    <div class="panel-b">
+    <div class="drop" id="drop"><b>${CATS.find(c => c.k === d.tab).label}</b> 파일을 여기로 끌어 놓거나 <b style="color:var(--primary)">클릭해서 선택</b>하세요.<br><span class="muted" style="font-size:12.5px">${d.tab === 'hometax' ? '홈택스에서 내려받은 PDF(신고서 접수증, 납부서, 조회 화면 등)를 올려주세요.' : d.tab === 'return' ? '제출할 신고서 PDF를 올려주세요.' : '엑셀·한글 파일은 [인쇄 → PDF로 저장]해서 올려주세요.'}</span><input type="file" id="dFile" multiple hidden accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"></div>
+    <ul class="file-list">${d.files.map((f,i) => f.cat !== d.tab ? '' : `<li><span>📄 ${esc(f.name)} <span class="muted">${fmtSize(f.size)}</span></span><button class="btn sm danger" data-f-del="${i}">삭제</button></li>`).join('')}</ul>
+    <div class="progress" id="upProg" hidden><div></div></div>
+  </div></div>
+
+  <div class="form-actions">
+    <button class="btn" data-go="dashboard">취소</button>
+    <button class="btn primary" id="dSubmit">결재 올리기</button>
+  </div>`;
+}
+
+function readDraftInputs(){
+  const d = draft; if(!d || !$('#dClient')) return;
+  d.client = $('#dClient').value.trim(); d.taxType = $('#dType').value; d.kind = $('#dKind').value; d.period = $('#dPeriod').value.trim();
+  d.dueDate = $('#dDue').value; d.memo = $('#dMemo').value; d.title = autoTitle();
+}
+function bindDraft(){
+  const d = draft;
+  const syncTitle = () => { readDraftInputs(); d.dirty = true; $('#dTitle').value = d.title; $('#dPeriod').placeholder = periodHint(d.taxType); };
+  ['#dType','#dPeriod'].forEach(s => { $(s).addEventListener('input', syncTitle); $(s).addEventListener('change', syncTitle); });
+  ['#dClient','#dKind'].forEach(s => $(s).addEventListener('change', () => { readDraftInputs(); d.dirty = true; }));
+  $('#dClient').addEventListener('input', () => { readDraftInputs(); d.dirty = true; });
+  ['#dDue','#dMemo'].forEach(s => $(s).addEventListener('input', () => { readDraftInputs(); d.dirty = true; }));
+  const drop = $('#drop'), inp = $('#dFile');
+  drop.addEventListener('click', () => inp.click());
+  inp.addEventListener('change', () => { addFiles(inp.files); inp.value = ''; });
+  drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); });
+  $('#dSubmit').addEventListener('click', submitDraft);
+  // 체크리스트
+  const ckBox = $('#ckBox');
+  const redrawCk = () => { ckBox.innerHTML = ckEditHtml(d.taxType, d.ck[d.taxType] ||= {}, { client:d.client, drafter:me.name }); };
+  let lastType = d.taxType;
+  $('#dType').addEventListener('change', () => { if(d.taxType !== lastType){ lastType = d.taxType; prefillKeep(d); redrawCk(); } });
+  $('#dClient').addEventListener('input', () => $$('#ckBox input.ro[title^="위 신고"]').forEach(el => el.value = el.closest('.ck-f').firstElementChild.textContent === '담당자' ? me.name : d.client));
+  $('#dClient').addEventListener('change', () => { if(prefillKeep(d)) redrawCk(); });
+  const onCk = e => {
+    const el = e.target.closest('[data-ck]'); if(!el) return;
+    const v = d.ck[d.taxType] ||= {};
+    if(el.type === 'checkbox') v[el.dataset.ck] = el.checked;
+    else if(el.hasAttribute('data-bizno')){
+      const before = el.value.slice(0, el.selectionStart ?? el.value.length).replace(/\D/g, '').length;
+      el.value = bizNoText(el.value);
+      let pos = 0, seen = 0; while(pos < el.value.length && seen < Math.min(before, 10)){ if(/\d/.test(el.value[pos])) seen++; pos++; }
+      try{ el.setSelectionRange(pos, pos); }catch{}
+      v[el.dataset.ck] = el.value;
+    }
+    else if(el.hasAttribute('data-money')){
+      const before = el.value.slice(0, el.selectionStart ?? el.value.length).replace(/[^\d]/g, '').length;
+      el.value = moneyText(el.value);
+      let pos = 0, seen = 0; while(pos < el.value.length && seen < before){ if(/\d/.test(el.value[pos])) seen++; pos++; }
+      try{ el.setSelectionRange(pos, pos); }catch{}
+      v[el.dataset.ck] = el.value.replace(/,/g, '');
+    }
+    else v[el.dataset.ck] = el.value;
+    d.dirty = true; ckRecalc(d.taxType, v);
+  };
+  ckBox.addEventListener('input', onCk); ckBox.addEventListener('change', onCk);
+}
+// 같은 거래처의 지난 결재에서 사업자번호·대표자·업태·개업일 같은 고정 정보를 빈칸에만 불러옴
+function prefillKeep(d){
+  const C = CHECKLISTS[d.taxType]; if(!C || !d.client) return false;
+  const v = d.ck[d.taxType] ||= {};
+  const prev = docs.filter(x => x.client === d.client && x.checklist?.v && x.status !== 'deleted').sort((a,b) => (b.createdAt||0) - (a.createdAt||0));
+  let changed = false;
+  C.sections.filter(s => s.t === 'fields').flatMap(s => s.items).filter(it => it.keep).forEach(it => {
+    if(v[it.k]) return;
+    const src = prev.find(x => x.checklist.v[it.k]);
+    if(src){ v[it.k] = src.checklist.v[it.k]; changed = true; }
+  });
+  return changed;
+}
+async function addFiles(fileList){
+  readDraftInputs();
+  const list = [...fileList]; let converted = 0;
+  for(let f of list){
+    const ext = (f.name.split('.').pop() || '').toLowerCase();
+    if(!ALLOWED_EXT.includes(ext)){ toast(`${f.name}: PDF나 사진만 올릴 수 있어요. 엑셀·한글은 PDF로 저장해서 올려주세요.`, true); continue; }
+    if(isImg(f) && !isPdf(f)){
+      try{ f = await imageToPdf(f); converted++; }
+      catch(e){ console.error(e); toast(`${f.name}: PDF로 바꾸지 못했습니다. ${errMsg(e)}`, true); continue; }
+    }
+    if(f.size > MAX_FILE){ toast(`${f.name}: 20MB를 넘습니다. 나눠서 올려주세요.`, true); continue; }
+    if(draft.files.some(x => x.name === f.name && x.size === f.size && x.cat === draft.tab)) continue;
+    f.cat = draft.tab;
+    draft.files.push(f);
+  }
+  if(converted) toast(`사진 ${converted}개를 PDF로 바꿨습니다.`);
+  draft.dirty = true; render();
+}
+async function submitDraft(){
+  readDraftInputs(); const d = draft;
+  if(!d.client) return toast('거래처를 입력하세요.', true);
+  if(!d.period) return toast('귀속기간을 입력하세요. (예: 26년 2기확정)', true);
+  if(!d.dueDate) return toast('신고기한을 입력하세요. 보관 시점 판단에 쓰입니다.', true);
+  if(!d.title) return toast('제목을 입력하세요.', true);
+  d.approvers = lineFor(me);
+  if(!d.approvers.length) return toast('결재선이 없습니다. 관리자에게 결재선 설정을 요청하세요.', true);
+  if(!d.files.some(f => f.cat === 'return')){ d.tab = 'return'; render(); return toast('신고서 탭에 신고서 파일을 첨부하세요.', true); }
+  const btn = $('#dSubmit'); btn.disabled = true; btn.textContent = '올리는 중…';
+  const prog = $('#upProg'); prog.hidden = false;
+  try{
+    const now = Date.now();
+    const data = {
+      docNo: genDocNo(), title:d.title, client:d.client, taxType:d.taxType, kind:d.kind, period:d.period, dueDate:d.dueDate, memo:d.memo,
+      drafterUid:me.uid, drafterName:me.name, drafterTeam:me.team||'', createdAt:now,
+      status:'pending', currentIndex:0,
+      approvers: d.approvers.map(uid => { const u = users.find(x => x.uid === uid); return { uid, name:u.name, role:u.role, team:u.team||'', status:'wait' }; }),
+      approverUids: [...d.approvers],
+      history: [{ at:now, uid:me.uid, name:me.name, action: d.fromId ? '재기안' : '기안', comment:'' }],
+      redraftOf: d.fromId || null,
+      checklist: CHECKLISTS[d.taxType] ? { type:d.taxType, v:Object.fromEntries(Object.entries(d.ck[d.taxType] || {}).filter(([,x]) => x !== '' && x !== false && x != null)) } : null
+    };
+    const ordered = CATS.flatMap(c => d.files.filter(f => f.cat === c.k));
+    const newId = await api.createDoc(data, ordered, p => prog.firstElementChild.style.width = Math.round(p*100)+'%');
+    if(d.fromId) await api.mutateDoc(d.fromId, x => { x.redraftedTo = newId; return x; }).catch(e => console.error(e));
+    draft = null; toast('결재를 올렸습니다.');
+    await refresh(true); go('mine');
+  }catch(e){ console.error(e); toast(errMsg(e), true); btn.disabled = false; btn.textContent = '결재 올리기'; }
+}
+
+/* ---------- 신고별 체크리스트 (결재서 앞표지) ---------- */
+// 결제신고별_체크리스트_최종.xlsx 의 부가세·소득세·법인세(2025 결산) 시트를 옮긴 것. 원천세는 결재 대상이 아니라 제외.
+// 값은 문서의 checklist = { type, v:{ 키:값 } } 에 저장. 키 구분자는 '|'
+const CREDIT_ROWS = ['창업중소기업세액감면','중소기업특별세액감면','고용증대','사회보험','통합고용','통합투자세액공제','연구인력비세액공제'];
+const CREDIT_TABLE = { t:'table', k:'cr', title:'세액공제/감면', rows:CREDIT_ROWS, total:true,
+  cols:[ {k:'prev',l:'전기',type:'money'}, {k:'cur',l:'당기',type:'money'}, {k:'use',l:'공제',type:'money'},
+         {k:'carry',l:'이월',type:'calc', f:r => r.prev + r.cur - r.use} ] };
+const OX = ['','O','X'];
+const CHECKLISTS = {
+  '부가가치세': { name:'부가세 신고 체크리스트', sections:[
+    { t:'fields', items:[ {k:'client',l:'상호',auto:'client'}, {k:'bizNo',l:'사업자등록번호',keep:true,type:'bizno',ph:'000-00-00000'},
+      {k:'ceo',l:'대표자',keep:true}, {k:'staff',l:'담당자',auto:'drafter'},
+      {k:'filedOn',l:'신고일',type:'date'}, {k:'vaRate',l:'부가율',ph:'예: 18.5%'} ] },
+    { t:'pair', left:{ k:'ts', title:'매출(과세)', rows:['전자','종이','수출','신카','현영','건별','영세'] },
+                right:{ k:'tp', title:'매입(과세)', rows:['전자','종이','수입','신카','현영','의제','불공'] } },
+    { t:'pair', left:{ k:'fs', title:'매출(면세)', rows:['전자','종이'] },
+                right:{ k:'fp', title:'매입(면세)', rows:['전자','종이'] } },
+    { t:'text', k:'note', title:'특이사항' } ] },
+  '종합소득세': { name:'종합소득세 신고 체크리스트', sections:[
+    { t:'fields', items:[ {k:'client',l:'소득자명',auto:'client'}, {k:'staff',l:'담당자',auto:'drafter'},
+      {k:'fee',l:'수수료',type:'money'}, {k:'duty',l:'신고의무',ph:'예: 복식부기의무자'},
+      {k:'method',l:'신고방법',ph:'예: 장부 / 추계'}, {k:'dutyNext',l:'신고의무(다음 연도)',ph:'예: 간편장부대상자'} ] },
+    { t:'checks', k:'inc', title:'소득종류', items:['사업(설계사)','사업(3.3%)','사업(일반)','근로','이자','배당','연금','기타'] },
+    { t:'text', k:'note', title:'특이사항' },
+    CREDIT_TABLE ] },
+  '법인세': { name:'법인세 결산 체크리스트', sections:[
+    { t:'fields', items:[ {k:'client',l:'상호',auto:'client'}, {k:'bizNo',l:'사업자등록번호',keep:true,type:'bizno',ph:'000-00-00000'},
+      {k:'bizType',l:'업태 / 종목',keep:true}, {k:'ceo',l:'대표자',keep:true},
+      {k:'openedOn',l:'개업연월일',type:'date',keep:true}, {k:'staff',l:'담당자',auto:'drafter'} ] },
+    { t:'fields', title:'기본사항', items:[ {k:'sales',l:'매출액',type:'money'}, {k:'cogs',l:'매출원가',type:'money'},
+      {k:'sga',l:'판매비와관리비',type:'money'}, {k:'ni',l:'당기순이익',type:'money'},
+      {k:'creditSum',l:'세액공제/감면',type:'sum',from:'cr',col:'use'}, {k:'prepaid',l:'법인세 중간예납',type:'money'},
+      {k:'dueCit',l:'법인세 신고기한',ph:'예: 3/31'}, {k:'dueLocal',l:'법인지방세 신고기한',ph:'예: 4/30'} ] },
+    { t:'grid', k:'base', title:'결산기본사항', head:'확인', rows:['합잔 검토','결산부속명세','법인 등기부등본','주주 변동 확인','기부금','가산세'] },
+    { t:'text', k:'note', title:'특이사항' },
+    { t:'table', k:'stock', title:'주식변동상황', rows:3,
+      cols:[ {k:'from',l:'양도자'}, {k:'to',l:'양수자'}, {k:'qty',l:'주식 수',type:'money'}, {k:'amt',l:'가액',type:'money'},
+             {k:'cap',l:'자본금',type:'money'}, {k:'stt',l:'증권거래세 신고',type:'ox'} ] },
+    { t:'table', k:'car', title:'업무용승용차', rows:3, total:true,
+      cols:[ {k:'no',l:'차량번호'}, {k:'own',l:'자가/리스/렌트',type:'select',opts:['','자가','리스','렌트']}, {k:'term',l:'기간'},
+             {k:'open',l:'기초',type:'money'}, {k:'dec',l:'당기감소',type:'money'}, {k:'inc',l:'당기증가',type:'money'},
+             {k:'close',l:'기말',type:'calc',f:r => r.open - r.dec + r.inc}, {k:'sold',l:'처분'} ] },
+    CREDIT_TABLE ] }
+};
+const ckKey = (...p) => p.join('|');
+// 사업자등록번호: 숫자 10자리까지만, 000-00-00000 형태로 하이픈 자동
+const bizNoText = s => { const n = String(s ?? '').replace(/\D/g, '').slice(0, 10); return n.length > 5 ? `${n.slice(0,3)}-${n.slice(3,5)}-${n.slice(5)}` : n.length > 3 ? `${n.slice(0,3)}-${n.slice(3)}` : n; };
+const numOf = s => { const n = Number(String(s ?? '').replace(/[^\d.-]/g, '')); return isFinite(n) ? n : 0; };
+const fmtNum = n => (n || n === 0) && n !== '' ? Number(n).toLocaleString('ko-KR') : '';
+const moneyText = s => { const t = String(s ?? '').replace(/[^\d-]/g, '').replace(/(?!^)-/g, ''); return t === '' || t === '-' ? t : Number(t).toLocaleString('ko-KR'); };
+const rowLabels = s => typeof s.rows === 'number' ? Array.from({length:s.rows}, (_,i) => String(i+1)) : s.rows;
+// 표 한 줄의 계산값(이월, 기말 등)
+function rowNums(s, v, r){ const o = {}; s.cols.forEach(c => { if(c.type === 'money') o[c.k] = numOf(v[ckKey(s.k, r, c.k)]); }); return o; }
+function rowHasData(s, v, r){ return s.cols.some(c => c.type !== 'calc' && String(v[ckKey(s.k, r, c.k)] ?? '') !== ''); }
+function cellCalc(s, v, r, c){ return rowHasData(s, v, r) ? c.f(rowNums(s, v, r)) : null; }
+function colTotal(s, v, c){
+  return rowLabels(s).reduce((t, r) => t + (c.type === 'calc' ? (cellCalc(s, v, r, c) || 0) : numOf(v[ckKey(s.k, r, c.k)])), 0);
+}
+function sumFrom(v, item){
+  const s = Object.values(CHECKLISTS).flatMap(x => x.sections).find(x => x.k === item.from);
+  return s ? colTotal(s, v, s.cols.find(c => c.k === item.col)) : 0;
+}
+function autoVal(item, ctx){ return item.auto === 'client' ? ctx.client : item.auto === 'drafter' ? ctx.drafter : ''; }
+const ckHasAny = v => Object.values(v || {}).some(x => x !== '' && x !== false && x != null);
+
+/* 입력 화면 */
+function ckEditHtml(type, v, ctx){
+  const C = CHECKLISTS[type];
+  if(!C) return `<div class="muted" style="font-size:13px">${type === '기타' ? '기타 세목은 체크리스트가 없습니다. 특이사항은 위 「검토 요청 내용」에 적어주세요.' : ''}</div>`;
+  const inp = (key, item, extra='') => {
+    const val = v[key] ?? '';
+    if(item.type === 'date') return `<input type="date" data-ck="${esc(key)}" value="${esc(val)}" ${extra}>`;
+    if(item.type === 'bizno') return `<input data-ck="${esc(key)}" data-bizno inputmode="numeric" maxlength="12" value="${esc(bizNoText(val))}" placeholder="${esc(item.ph || '')}" ${extra}>`;
+    if(item.type === 'money') return `<input data-ck="${esc(key)}" data-money inputmode="numeric" class="num" value="${esc(moneyText(val))}" placeholder="${esc(item.ph || '')}" ${extra}>`;
+    if(item.type === 'ox') return `<select data-ck="${esc(key)}" ${extra}>${OX.map(o => `<option ${val===o?'selected':''}>${o}</option>`).join('')}</select>`;
+    if(item.type === 'select') return `<select data-ck="${esc(key)}" ${extra}>${item.opts.map(o => `<option ${val===o?'selected':''}>${o}</option>`).join('')}</select>`;
+    return `<input data-ck="${esc(key)}" value="${esc(val)}" placeholder="${esc(item.ph || '')}" ${extra}>`;
+  };
+  const grid = g => `<table class="ck-t"><thead><tr><th class="ck-h" colspan="3">${esc(g.title)}</th></tr><tr><th>구분</th><th style="width:70px">${esc(g.head || '발생')}</th><th>비고</th></tr></thead><tbody>
+    ${g.rows.map(r => `<tr><td class="lb">${esc(r)}</td><td>${inp(ckKey(g.k, r, 'o'), {type:'ox'})}</td><td>${inp(ckKey(g.k, r, 'n'), {})}</td></tr>`).join('')}</tbody></table>`;
+  return C.sections.map(s => {
+    if(s.t === 'fields') return `${s.title ? `<div class="ck-sec">${esc(s.title)}</div>` : ''}<div class="ck-fields">${s.items.map(it => `
+      <label class="ck-f"><span>${esc(it.l)}</span>${it.auto ? `<input class="ro" value="${esc(autoVal(it, ctx))}" readonly tabindex="-1" title="위 신고 정보에서 자동으로 채워집니다">`
+        : it.type === 'sum' ? `<input class="ro num" data-cksum="${esc(it.k)}" value="${esc(fmtNum(sumFrom(v, it)))}" readonly tabindex="-1" title="아래 세액공제/감면 표의 공제 합계">`
+        : inp(it.k, it)}</label>`).join('')}</div>`;
+    if(s.t === 'pair') return `<div class="ck-pair">${grid(s.left)}${grid(s.right)}</div>`;
+    if(s.t === 'grid') return `<div style="margin-top:10px">${grid(s)}</div>`;
+    if(s.t === 'checks') return `<div class="ck-sec">${esc(s.title)}</div><div class="ck-checks">${s.items.map(it => `<label><input type="checkbox" data-ck="${esc(ckKey(s.k, it))}" ${v[ckKey(s.k, it)] ? 'checked' : ''}> ${esc(it)}</label>`).join('')}</div>`;
+    if(s.t === 'text') return `<div class="ck-sec">${esc(s.title)}</div><textarea data-ck="${esc(s.k)}" rows="3">${esc(v[s.k] || '')}</textarea>`;
+    if(s.t === 'table') return `<div class="ck-sec">${esc(s.title)}</div><div class="ck-scroll"><table class="ck-t"><thead><tr>${typeof s.rows === 'number' ? '<th style="width:28px"></th>' : '<th>구분</th>'}${s.cols.map(c => `<th>${esc(c.l)}</th>`).join('')}</tr></thead><tbody>
+      ${rowLabels(s).map(r => `<tr><td class="lb">${esc(r)}</td>${s.cols.map(c => c.type === 'calc'
+          ? `<td><input class="ro num" data-ckcalc="${esc(ckKey(s.k, r, c.k))}" value="${esc(fmtNum(cellCalc(s, v, r, c)))}" readonly tabindex="-1"></td>`
+          : `<td>${inp(ckKey(s.k, r, c.k), c)}</td>`).join('')}</tr>`).join('')}
+      ${s.total ? `<tr class="ck-sum"><td class="lb">합계</td>${s.cols.map(c => c.type === 'money' || c.type === 'calc' ? `<td class="num" data-cktotal="${esc(ckKey(s.k, c.k))}">${fmtNum(colTotal(s, v, c))}</td>` : '<td></td>').join('')}</tr>` : ''}
+      </tbody></table></div>`;
+    return '';
+  }).join('');
+}
+// 입력할 때마다 계산칸(이월·기말·합계·세액공제 합계)만 다시 채움
+function ckRecalc(type, v){
+  const C = CHECKLISTS[type]; if(!C) return;
+  C.sections.forEach(s => {
+    if(s.t === 'table') s.cols.forEach(c => {
+      if(c.type === 'calc') rowLabels(s).forEach(r => { const el = $(`[data-ckcalc="${CSS.escape(ckKey(s.k, r, c.k))}"]`); if(el) el.value = fmtNum(cellCalc(s, v, r, c)); });
+      const t = $(`[data-cktotal="${CSS.escape(ckKey(s.k, c.k))}"]`); if(t) t.textContent = fmtNum(colTotal(s, v, c));
+    });
+    if(s.t === 'fields') s.items.filter(it => it.type === 'sum').forEach(it => { const el = $(`[data-cksum="${CSS.escape(it.k)}"]`); if(el) el.value = fmtNum(sumFrom(v, it)); });
+  });
+}
+
+/* 보기·인쇄 화면 (결재자 확인용, PDF 표지) */
+function ckViewHtml(d){
+  const ck = d.checklist; const C = ck && CHECKLISTS[ck.type];
+  if(!C) return '';
+  const v = ck.v || {}, ctx = { client:d.client, drafter:d.drafterName };
+  const show = (val, item) => item.type === 'money' ? moneyText(val) : esc(val ?? '');
+  const grid = (g, rows = g.rows, head = true) => `<table class="ck-t"><thead>${head ? `<tr><th class="ck-h" colspan="3">${esc(g.title)}</th></tr>` : ''}<tr><th style="width:30%">구분</th><th style="width:14%">${esc(g.head || '발생')}</th><th>비고</th></tr></thead><tbody>
+    ${rows.map(r => `<tr><td class="lb">${esc(r)}</td><td class="c">${esc(v[ckKey(g.k, r, 'o')] || '')}</td><td>${esc(v[ckKey(g.k, r, 'n')] || '')}</td></tr>`).join('')}</tbody></table>`;
+  const body = C.sections.map(s => {
+    if(s.t === 'fields') return `${s.title ? `<div class="ck-sec">${esc(s.title)}</div>` : ''}<table class="ck-t ck-kv"><tbody>${
+      s.items.reduce((rows, it, i) => { if(i % 2 === 0) rows.push([]); rows[rows.length-1].push(it); return rows; }, []).map(pair => `<tr>${pair.map(it => {
+        const val = it.auto ? esc(autoVal(it, ctx)) : it.type === 'sum' ? fmtNum(sumFrom(v, it)) : show(v[it.k], it);
+        return `<th>${esc(it.l)}</th><td class="${it.type === 'money' || it.type === 'sum' ? 'num' : ''}">${val}</td>`; }).join('')}${pair.length < 2 ? '<th></th><td></td>' : ''}</tr>`).join('')}</tbody></table>`;
+    if(s.t === 'pair') return `<div class="ck-pair">${grid(s.left)}${grid(s.right)}</div>`;
+    if(s.t === 'grid'){ const h = Math.ceil(s.rows.length / 2); return `<div class="ck-sec">${esc(s.title)}</div><div class="ck-pair" style="margin-top:0">${grid(s, s.rows.slice(0, h), false)}${grid(s, s.rows.slice(h), false)}</div>`; }
+    if(s.t === 'checks') return `<div class="ck-sec">${esc(s.title)}</div><div class="ck-checks">${s.items.map(it => `<span class="ck-box ${v[ckKey(s.k, it)] ? 'on' : ''}">${v[ckKey(s.k, it)] ? '☑' : '☐'} ${esc(it)}</span>`).join('')}</div>`;
+    if(s.t === 'text') return `<div class="ck-sec">${esc(s.title)}</div><div class="ck-note">${esc(v[s.k] || '') || '&nbsp;'}</div>`;
+    if(s.t === 'table'){
+      const rows = rowLabels(s).filter(r => rowHasData(s, v, r));   // 빈 줄은 인쇄하지 않음
+      if(!rows.length) return `<div class="ck-sec">${esc(s.title)}</div><div class="ck-note muted-p">해당 없음</div>`;
+      return `<div class="ck-sec">${esc(s.title)}</div><table class="ck-t"><thead><tr>${typeof s.rows === 'number' ? '' : '<th>구분</th>'}${s.cols.map(c => `<th>${esc(c.l)}</th>`).join('')}</tr></thead><tbody>
+        ${rows.map(r => `<tr>${typeof s.rows === 'number' ? '' : `<td class="lb">${esc(r)}</td>`}${s.cols.map(c => c.type === 'calc' ? `<td class="num">${fmtNum(cellCalc(s, v, r, c))}</td>`
+          : `<td class="${c.type === 'money' ? 'num' : c.type === 'ox' ? 'c' : ''}">${show(v[ckKey(s.k, r, c.k)], c)}</td>`).join('')}</tr>`).join('')}
+        ${s.total ? `<tr class="ck-sum">${typeof s.rows === 'number' ? '' : '<td class="lb">합계</td>'}${s.cols.map((c, i) => c.type === 'money' || c.type === 'calc' ? `<td class="num">${fmtNum(colTotal(s, v, c))}</td>` : `<td>${typeof s.rows === 'number' && i === 0 ? '<b>합계</b>' : ''}</td>`).join('')}</tr>` : ''}
+        </tbody></table>`;
+    }
+    return '';
+  }).join('');
+  return `<div class="ck-view"><div class="ck-title">${esc(ckTitle(d))}</div>${body}</div>`;
+}
+// "2025년 2기예정 부가세 신고 체크리스트" 처럼 귀속기간을 붙인 제목
+function ckTitle(d){
+  const C = CHECKLISTS[d.checklist?.type || d.taxType]; if(!C) return '';
+  let p = (d.period || '').trim().replace(/^(\d{2})년/, '20$1년');
+  if(YEARLY.includes(d.taxType) && p && !/귀속$/.test(p)) p += ' 귀속';
+  return [p, C.name].filter(Boolean).join(' ');
+}
+const CK_CSS = `
+.ck-view{font-size:12px}
+.ck-title{font-weight:800;font-size:15px;text-align:center;margin:2px 0 8px}
+.ck-sec{font-weight:700;margin:10px 0 5px;font-size:12.5px}
+.ck-t{border-collapse:collapse;width:100%;margin:0}
+.ck-t th,.ck-t td{border:1px solid #b9c0ca;padding:3px 7px;text-align:left;vertical-align:middle}
+.ck-t th{background:#f2f4f7;font-weight:600;white-space:nowrap;width:auto}
+.ck-t th.ck-h{background:#e4ebf3;text-align:center}
+.ck-t td.lb{background:#fafbfc;font-weight:600;white-space:nowrap}
+.ck-t td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ck-t td.c{text-align:center;font-weight:700}
+.ck-t tr.ck-sum td{background:#f2f4f7;font-weight:700}
+.ck-kv th{width:16%}.ck-kv td{width:34%}
+.ck-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+.ck-checks{display:flex;flex-wrap:wrap;gap:6px 16px}
+.ck-box{color:#98a2b3}.ck-box.on{color:#111;font-weight:700}
+.ck-note{border:1px solid #b9c0ca;padding:5px 8px;min-height:26px;white-space:pre-wrap}
+.muted-p{color:#98a2b3}`;
+document.getElementById('ckCss').textContent = CK_CSS;
+
+/* ---------- 문서 상세 ---------- */
+// 빨간 타원형 도장: 이름을 한 글자씩 세로로
+const seal = name => { const n = [...String(name || '')]; return `<span class="seal${n.length > 3 ? ' sm' : ''}">${n.map(c => `<span>${esc(c)}</span>`).join('')}</span>`; };
+function stampTable(d){
+  const cols = [{ head:'담당자', body:seal(d.drafterName), dt:fmtShort(d.createdAt) }];
+  d.approvers.forEach((a,i) => {
+    let body;
+    if(a.status === 'approved') body = seal(a.name) + (a.mode === '전결' ? '<span class="seal-note">전결</span>' : '');
+    else if(a.status === 'rejected') body = `<div class="stamp rej">수정<span style="font-size:10px">${esc(a.name)}</span></div>`;
+    else if(a.status === 'skipped') body = `<span class="stamp-skip">${esc(a.name)}<br>(전결)</span>`;
+    else body = `<span class="stamp-wait">${esc(a.name)}</span>${d.status==='pending' && i===d.currentIndex ? '<span class="cur-mark">결재중</span>':''}`;
+    cols.push({ head:esc(roleLabel(a)), body, dt: a.at ? fmtShort(a.at) : '' });
+  });
+  return `<table class="stamp-tbl"><tr>${cols.map(c => `<th>${c.head}</th>`).join('')}</tr>
+    <tr>${cols.map(c => `<td>${c.body}</td>`).join('')}</tr>
+    <tr>${cols.map(c => `<td class="dt">${c.dt || '&nbsp;'}</td>`).join('')}</tr></table>`;
+}
+
+function openDoc(id){
+  const d = docs.find(x => x.id === id); if(!d) return;
+  const turn = myTurn(d);
+  const isDrafter = d.drafterUid === me.uid;
+  const canWithdraw = isDrafter && d.status === 'pending' && d.currentIndex === 0;
+  const canRedraft = isDrafter && needsFix(d);
+  const canJeon = turn && isMgr(me) && d.currentIndex < d.approvers.length - 1;
+  const canDelete = canDeleteDoc(d);
+  const inTrash = d.status === 'deleted' && isMgr(me);
+  const files = d.files || [];
+  $('#modalRoot').innerHTML = `
+  <div class="modal-bg" id="mbg"><div class="modal">
+    <div class="modal-h">
+      <div><h3>${esc(d.title)}</h3><div class="muted">${esc(d.docNo)} · ${statusCell(d)}</div></div>
+      <div style="display:flex;gap:6px;align-items:center"><button class="btn sm" id="printBtn">인쇄</button><button class="x" id="mClose">×</button></div>
+    </div>
+    <div class="modal-b">
+      <div style="overflow-x:auto;margin-bottom:18px">${stampTable(d)}</div>
+      <div class="info">
+        <div class="k">거래처</div><div>${esc(d.client)}</div><div class="k">세목 · 유형</div><div>${esc(d.taxType)}${d.kind ? ' · ' + esc(d.kind) : ''}</div>
+        <div class="k">귀속기간</div><div>${esc(d.period||'-')}</div><div class="k">신고기한</div><div>${dueCell(d)}</div>
+        <div class="k">기안자</div><div>${esc(d.drafterName)}</div><div class="k">기안일시</div><div>${fmtDT(d.createdAt)}</div>
+      </div>
+      ${d.memo ? `<div class="sec-t">검토 요청 내용</div><div class="memo">${esc(d.memo)}</div>` : ''}
+      ${d.checklist ? `<div class="sec-t">신고 체크리스트</div>${ckViewHtml(d)}` : ''}
+
+      <div class="sec-t">첨부파일 ${files.length || d.archived?.files?.length || 0}개</div>
+      ${d.status === 'archived'
+        ? `<div class="note">공유폴더에 올린 문서입니다. 이 사이트에 있던 첨부파일은 지웠고 기록만 남아 있습니다.<br>
+           파일명: <b>${esc(d.archived?.fileName || d.archived?.path || '')}</b> (${fmtDT(d.archived?.at)} · ${esc(d.archived?.by||'')})<br>
+           ${(d.archived?.files||[]).map(f => `· ${esc(f.name)} (${fmtSize(f.size)})`).join('<br>')}</div>`
+        : `<div class="tabs" style="padding:0;margin-bottom:4px">${CATS.map(c => `<button class="tab" data-vtab="${c.k}">${c.label} <span class="tab-n">${files.filter(f => catOf(f) === c.k).length}</span></button>`).join('')}</div>
+           ${CATS.map(c => `<ul class="file-list" data-vpane="${c.k}" hidden>${files.map((f,i) => catOf(f) !== c.k ? '' : `<li><span>📄 ${esc(f.name)} <span class="muted">${fmtSize(f.size)}</span></span>
+            <span style="display:flex;gap:6px"><button class="btn sm" data-fopen="${i}">열기</button><button class="btn sm" data-fdown="${i}">내려받기</button></span></li>`).join('') || '<li class="muted" style="justify-content:center">첨부된 파일이 없습니다.</li>'}</ul>`).join('')}`}
+
+      ${turn ? `<div class="act-box">
+        <b>결재 의견</b> <span class="muted">(수정 요청할 때는 필수)</span>
+        <textarea id="cmt" placeholder="의견을 남겨주세요"></textarea>
+        <div class="act-row">
+          <button class="btn danger" id="rejBtn">수정 요청</button>
+          ${canJeon ? `<button class="btn" id="jeonBtn" title="남은 결재를 생략하고 완료 처리">전결</button>` : ''}
+          <button class="btn primary" id="okBtn">승인</button>
+        </div></div>` : ''}
+      ${d.status === 'deleted' ? `<div class="note" style="margin-top:16px">${esc(d.deletedBy||'')}님이 ${fmtDT(d.deletedAt)}에 삭제한 문서입니다.</div>` : ''}
+      ${inTrash ? `<div class="act-row" style="margin-top:12px">
+        <button class="btn danger" id="purgeBtn" style="margin-right:auto">영구 삭제</button>
+        <button class="btn primary" id="restoreBtn">복원</button></div>` : ''}
+      ${canWithdraw || canRedraft || canDelete ? `<div class="act-row" style="margin-top:16px">
+        ${canDelete ? `<button class="btn danger" id="delBtn" style="margin-right:auto">삭제</button>` : ''}
+        ${canWithdraw ? `<button class="btn danger" id="wdBtn">회수</button>` : ''}
+        ${canRedraft ? `<button class="btn primary" id="rdBtn">수정해서 다시 올리기</button>` : ''}</div>` : ''}
+
+      <div class="sec-t">결재 이력</div>
+      <ul class="hist">${d.history.map(h => `<li><b>${esc(h.name)}</b> · ${esc(h.action)} <span class="when">${fmtDT(h.at)}</span>${h.comment ? `<div class="cm">${esc(h.comment)}</div>` : ''}</li>`).join('')}</ul>
+    </div>
+  </div></div>`;
+
+  const close = () => $('#modalRoot').innerHTML = '';
+  $('#mClose').onclick = close;
+  $('#mbg').addEventListener('click', e => { if(e.target.id === 'mbg') close(); });
+  $('#printBtn').onclick = () => { const w = window.open('', '_blank'); if(!w) return toast('이 화면에서는 새 창을 열 수 없습니다. 직접 연 주소에서 인쇄해 주세요.', true); w.document.write(reportHtml(d)); w.document.close(); w.focus(); setTimeout(() => w.print(), 300); };
+  const showTab = k => { $$('[data-vtab]').forEach(b => b.classList.toggle('on', b.dataset.vtab === k)); $$('[data-vpane]').forEach(p => p.hidden = p.dataset.vpane !== k); };
+  if($('[data-vtab]')){ $$('[data-vtab]').forEach(b => b.onclick = () => showTab(b.dataset.vtab)); showTab((CATS.find(c => files.some(f => catOf(f) === c.k)) || CATS[0]).k); }
+  $$('[data-fopen]').forEach(b => b.onclick = async () => {
+    const f = files[+b.dataset.fopen];
+    const w = window.open('', '_blank');
+    if(!w) return toast('이 화면에서는 새 창을 열 수 없습니다. 직접 연 주소에서 열어주세요.', true);
+    try{ w.location.href = await api.fileUrl(f); }catch(e){ w.close(); toast(errMsg(e), true); }
+  });
+  $$('[data-fdown]').forEach(b => b.onclick = async () => {
+    const f = files[+b.dataset.fdown];
+    try{ const blob = await api.fileBlob(f); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = f.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
+    catch(e){ toast(errMsg(e), true); }
+  });
+  const act = async (fn, msg) => {
+    try{ await api.mutateDoc(d.id, fn); toast(msg); close(); await refresh(true); }
+    catch(e){ console.error(e); toast(errMsg(e), true); }
+  };
+  if(turn){
+    $('#okBtn').onclick = () => act(x => applyApprove(x, $('#cmt').value.trim(), false), '승인했습니다.');
+    $('#jeonBtn') && ($('#jeonBtn').onclick = async () => { if(await ask('전결하면 남은 결재자는 생략되고 결재가 완료됩니다. 진행할까요?', '전결')) act(x => applyApprove(x, $('#cmt').value.trim(), true), '전결 처리했습니다.'); });
+    $('#rejBtn').onclick = () => { const c = $('#cmt').value.trim(); if(!c) return toast('수정할 내용을 입력하세요.', true); act(x => applyReject(x, c), '수정을 요청했습니다. 결재 검토함으로 이동했어요.'); };
+  }
+  if(canWithdraw) $('#wdBtn').onclick = async () => { if(await ask('결재를 회수할까요? 회수 후 수정해서 다시 올릴 수 있습니다.', '회수', true)) act(x => applyWithdraw(x), '회수했습니다.'); };
+  if(canRedraft) $('#rdBtn').onclick = () => { close(); draft = newDraft(d); view = 'draft'; render(); };
+  if(canDelete) $('#delBtn').onclick = async () => {
+    const msg = `「${d.title}」 결재를 삭제할까요?` + (isMgr(me) ? '\n휴지통으로 옮겨지고, 휴지통에서 복원할 수 있습니다.' : '\n삭제 후 되돌리려면 팀장·관리자에게 복원을 요청하세요.');
+    if(!await ask(msg, '삭제', true)) return;
+    try{ await deleteApproval(d); toast('삭제했습니다.'); close(); await refresh(true); }
+    catch(e){ console.error(e); toast(errMsg(e), true); }
+  };
+  if(inTrash){
+    $('#restoreBtn').onclick = async () => {
+      try{ await restoreApproval(d); toast('복원했습니다.'); close(); await refresh(true); }
+      catch(e){ console.error(e); toast(errMsg(e), true); }
+    };
+    $('#purgeBtn').onclick = async () => {
+      if(!await ask(`「${d.title}」을 영구 삭제할까요?\n첨부파일과 결재 이력이 모두 지워지고 되돌릴 수 없습니다.`, '영구 삭제', true)) return;
+      try{ await api.deleteDoc(d.id); toast('영구 삭제했습니다.'); close(); await refresh(true); }
+      catch(e){ console.error(e); toast(errMsg(e), true); }
+    };
+  }
+}
+
+// 결재완료·보관완료가 아닌 문서는 기안자 본인 또는 팀장·관리자가 삭제(휴지통으로 이동)할 수 있음
+function canDeleteDoc(d){
+  return ['pending','rejected','withdrawn'].includes(d.status) && (d.drafterUid === me.uid || isMgr(me));
+}
+async function deleteApproval(d){
+  await api.mutateDoc(d.id, x => {
+    if(!canDeleteDoc(x)) throw new Error('결재완료된 문서는 삭제할 수 없습니다.');
+    const now = Date.now();
+    x.deletedFrom = x.status; x.status = 'deleted'; x.deletedAt = now; x.deletedBy = me.name; x.deletedByUid = me.uid;
+    x.history = [...(x.history || []), { at:now, uid:me.uid, name:me.name, action:'삭제', comment:'' }];
+    return x;
+  });
+  // 재기안 문서를 지우면 원래 문서가 다시 '결재 검토'에 보이도록 연결을 풀어줌
+  if(d.redraftOf) await api.mutateDoc(d.redraftOf, x => { if(x.redraftedTo === d.id) delete x.redraftedTo; return x; }).catch(e => console.error(e));
+}
+async function restoreApproval(d){
+  await api.mutateDoc(d.id, x => {
+    if(x.status !== 'deleted' || !isMgr(me)) throw new Error('휴지통에 있는 문서만 복원할 수 있습니다.');
+    x.status = x.deletedFrom || 'withdrawn';
+    delete x.deletedFrom; delete x.deletedAt; delete x.deletedBy; delete x.deletedByUid;
+    x.history = [...(x.history || []), { at:Date.now(), uid:me.uid, name:me.name, action:'복원', comment:'' }];
+    return x;
+  });
+  if(d.redraftOf) await api.mutateDoc(d.redraftOf, x => { if(!x.redraftedTo) x.redraftedTo = d.id; return x; }).catch(e => console.error(e));
+}
+
+function applyApprove(d, comment, jeon){
+  const i = d.currentIndex, a = d.approvers[i];
+  if(d.status !== 'pending' || !a || a.uid !== me.uid) throw new Error('지금은 결재 차례가 아닙니다. 새로고침해 주세요.');
+  const now = Date.now();
+  a.status = 'approved'; a.at = now; a.comment = comment || ''; a.mode = jeon ? '전결' : '결재';
+  if(jeon){ for(let k = i+1; k < d.approvers.length; k++) d.approvers[k].status = 'skipped'; d.currentIndex = d.approvers.length; }
+  else d.currentIndex = i + 1;
+  if(d.currentIndex >= d.approvers.length){ d.status = 'approved'; d.completedAt = now; }
+  d.history.push({ at:now, uid:me.uid, name:me.name, action: jeon ? '전결' : '승인', comment: comment || '' });
+  return d;
+}
+function applyReject(d, comment){
+  const i = d.currentIndex, a = d.approvers[i];
+  if(d.status !== 'pending' || !a || a.uid !== me.uid) throw new Error('지금은 결재 차례가 아닙니다. 새로고침해 주세요.');
+  const now = Date.now();
+  a.status = 'rejected'; a.at = now; a.comment = comment;
+  d.status = 'rejected'; d.completedAt = now;
+  d.history.push({ at:now, uid:me.uid, name:me.name, action:'수정요청', comment });
+  return d;
+}
+function applyWithdraw(d){
+  if(d.status !== 'pending' || d.currentIndex !== 0 || d.drafterUid !== me.uid) throw new Error('이미 결재가 시작되어 회수할 수 없습니다.');
+  d.status = 'withdrawn'; d.completedAt = Date.now();
+  d.history.push({ at:Date.now(), uid:me.uid, name:me.name, action:'회수', comment:'' });
+  return d;
+}
+
+async function batchApprove(){
+  const ids = [...selected]; if(!ids.length) return;
+  if(!(await ask(`${ids.length}건을 일괄 승인할까요? (의견 없이 승인됩니다)`, '일괄 승인'))) return;
+  let ok = 0, fail = 0;
+  for(const id of ids){
+    try{ await api.mutateDoc(id, x => applyApprove(x, '', false)); ok++; }catch(e){ console.error(e); fail++; }
+  }
+  selected.clear(); await refresh(true);
+  toast(`${ok}건 승인${fail ? `, ${fail}건 실패` : ''}`, !!fail);
+}
+
+/* ---------- 결재이력 문서(인쇄·보관용) ---------- */
+function reportHtml(d, part = 'all'){
+  const files = d.files?.length ? d.files : (d.archived?.files || []);
+  const head = `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>결재이력 - ${esc(d.title)}</title>
+  <style>body{font-family:"Malgun Gothic",sans-serif;color:#111;margin:30px;font-size:13px}h1{font-size:20px;text-align:center;margin:0 0 20px}
+  table{border-collapse:collapse;width:100%;margin-bottom:16px}th,td{border:1px solid #888;padding:6px 8px;text-align:left;vertical-align:top}th{background:#f1f1f1;width:110px}
+  .stamp{border-collapse:collapse;width:auto;margin-left:auto}.stamp th,.stamp td{text-align:center;width:90px;vertical-align:middle}.stamp td{height:84px}.stamp td.s{height:auto}
+  .seal{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;width:40px;height:62px;border:2.5px solid #d4202a;border-radius:50%;color:#d4202a;font-family:"Malgun Gothic","맑은 고딕",sans-serif;font-weight:700;font-size:14px;line-height:1.05}
+  .seal.sm{font-size:11.5px}.seal-note{display:block;font-size:10.5px;color:#d4202a;font-weight:700;margin-top:3px}
+  .r{color:#c00;font-weight:bold}.s{font-size:11px;color:#555}h2{font-size:14px;margin:18px 0 8px}${CK_CSS}.pb{break-before:page;page-break-before:always}.info td{width:32%}.info th,.info td{padding:4px 8px;vertical-align:middle}.info{margin-bottom:12px}body.cv{margin:24px 28px;font-size:12px}body.cv h1{margin-bottom:12px}body.cv .stamp{margin-bottom:12px}body.cv .stamp td{height:70px}body.cv .stamp td.s{height:auto;padding:3px 6px}</style></head><body>
+  `;
+  // 1쪽: 앞표지(결재칸 + 신고 정보 + 체크리스트) / 2쪽~: 첨부파일 목록과 결재 이력
+  const cover = `<h1>신고서 결재서</h1>
+  <table class="stamp"><tr><th>담당자</th>${d.approvers.map(a => `<th>${esc(roleLabel(a))}</th>`).join('')}</tr>
+  <tr><td>${seal(d.drafterName)}</td>${d.approvers.map(a => `<td>${a.status==='approved' ? seal(a.name) + (a.mode==='전결' ? '<span class="seal-note">전결</span>' : '') : a.status==='rejected' ? `<span class="r">수정요청<br>${esc(a.name)}</span>` : a.status==='skipped' ? `<span class="s">${esc(a.name)}<br>(전결 생략)</span>` : `<span class="s">${esc(a.name)}<br>미결</span>`}</td>`).join('')}</tr>
+  <tr><td class="s">${fmtDT(d.createdAt)}</td>${d.approvers.map(a => `<td class="s">${a.at ? fmtDT(a.at) : ''}</td>`).join('')}</tr></table>
+  <table class="info">
+  <tr><th>문서번호</th><td>${esc(d.docNo)}</td><th>상태</th><td>${esc(STATUS[d.status === 'archived' ? d.prevStatus : d.status] || '')}</td></tr>
+  ${d.checklist ? '' : `<tr><th>제목</th><td colspan="3">${esc(d.title)}</td></tr>`}
+  <tr><th>거래처</th><td>${esc(d.client)}</td><th>세목 · 유형</th><td>${esc(d.taxType)}${d.kind ? ' · ' + esc(d.kind) : ''}</td></tr>
+  <tr><th>귀속기간</th><td>${esc(d.period||'')}</td><th>신고기한</th><td>${esc(d.dueDate||'')}</td></tr>
+  <tr><th>기안자</th><td>${esc(d.drafterName)}</td><th>기안일시</th><td>${fmtDT(d.createdAt)}</td></tr>
+  <tr><th>검토 요청</th><td colspan="3" style="white-space:pre-wrap">${esc(d.memo||'')}</td></tr></table>
+  ${ckViewHtml(d)}`;
+  const log = `  <h2>첨부파일</h2><table><tr><th style="width:84px">구분</th><th style="width:auto">파일명</th><th style="width:80px">크기</th><th style="width:auto">SHA-256 (위변조 확인용)</th></tr>
+  ${CATS.flatMap(c => files.filter(f => catOf(f) === c.k)).map(f => `<tr><td>${CATS.find(c => c.k === catOf(f)).label}</td><td>${esc(f.name)}</td><td>${fmtSize(f.size)}</td><td style="font-family:monospace;font-size:10px;word-break:break-all">${esc(f.sha256||'')}</td></tr>`).join('')}</table>
+  <h2>결재 이력</h2><table><tr><th style="width:140px">일시</th><th style="width:90px">처리자</th><th style="width:70px">처리</th><th style="width:auto">의견</th></tr>
+  ${d.history.map(h => `<tr><td>${fmtDT(h.at)}</td><td>${esc(h.name)}</td><td>${esc(h.action)}</td><td style="white-space:pre-wrap">${esc(h.comment||'')}</td></tr>`).join('')}</table>
+  <p class="s">출력일시 ${fmtDT(Date.now())}</p>`;
+  const body = part === 'cover' ? cover : part === 'log' ? `<h1 style="font-size:16px">첨부·결재 이력 — ${esc(d.title)}</h1>` + log : cover + '<div class="pb"></div>' + log;
+  return head.replace('<body>', part === 'log' ? '<body>' : '<body class="cv">') + body + '</body></html>';
+}
+
+/* ---------- 결재선 설정 (관리자) ---------- */
+function viewLine(){
+  if(!lineEdit) lineEdit = [...approvalLine];
+  const L = lineEdit;
+  const dirty = JSON.stringify(L) !== JSON.stringify(approvalLine);
+  const others = users.filter(u => u.active !== false && !L.includes(u.uid));
+  const sample = users.find(u => u.active !== false && !L.includes(u.uid) && u.role === 'staff');
+  const preview = who => { const l = L.filter(uid => uid !== who.uid && users.some(u => u.uid === uid && u.active !== false)); return l.length ? l.map(userName).map(esc).join(' → ') : '<span style="color:var(--red)">결재자 없음</span>'; };
+  return `
+  <div class="panel"><div class="panel-h"><h3>공통 결재선</h3><span class="muted">모든 세목·모든 직원에게 똑같이 적용됩니다.</span></div><div class="panel-b">
+    ${L.length ? `<div class="ap-list">${L.map((uid,i) => { const u = users.find(x => x.uid === uid); const off = !u || u.active === false; return `
+      <div class="ap-item"><span class="no">${i+1}</span><span class="nm"><b>${esc(u?.name || '(삭제된 구성원)')}</b> <span class="muted">${esc(u?.team || ROLES[u?.role] || '')}</span>${off ? ' <span class="chip rejected">사용중지 — 결재선에서 빠짐</span>' : ''}</span>
+        <button class="btn sm" data-lup="${i}" ${i===0?'disabled':''}>▲</button>
+        <button class="btn sm" data-ldown="${i}" ${i===L.length-1?'disabled':''}>▼</button>
+        <button class="btn sm danger" data-ldel="${i}">빼기</button></div>`; }).join('')}</div>`
+      : `<div class="empty" style="padding:20px">결재자가 없습니다. 아래에서 순서대로 추가하세요. (예: 팀장 → 대표)</div>`}
+    <div class="ap-add" style="margin-top:10px">
+      <select id="lSel"><option value="">결재자 선택</option>${others.map(u => `<option value="${esc(u.uid)}">${esc(u.name)} (${esc(u.team || ROLES[u.role])})</option>`).join('')}</select>
+      <button class="btn" id="lAdd">추가</button>
+    </div>
+    <div class="form-actions" style="margin-top:16px">
+      ${dirty ? `<span class="muted" style="align-self:center;margin-right:auto">저장하지 않은 변경이 있습니다.</span><button class="btn" id="lReset">되돌리기</button>` : ''}
+      <button class="btn primary" id="lSave" ${dirty ? '' : 'disabled'}>결재선 저장</button>
+    </div>
+  </div></div>
+  <div class="note">
+    · 기안자가 결재선에 들어 있으면 본인 차례는 건너뜁니다.${sample ? `<br>· 예) ${esc(sample.name)}(팀원)이 올리면: <b>${preview(sample)}</b>` : ''}
+    ${L.slice(0,-1).map(uid => { const u = users.find(x => x.uid === uid); return u ? `<br>· 예) ${esc(u.name)}이(가) 올리면: <b>${preview(u)}</b>` : ''; }).join('')}
+    <br>· 바꾼 결재선은 <b>새로 올리는 문서부터</b> 적용됩니다. 이미 진행 중인 문서는 올릴 때의 결재선을 그대로 따릅니다.
+  </div>`;
+}
+async function saveLine(){
+  if(!lineEdit.length) return toast('결재자를 한 명 이상 넣어주세요.', true);
+  try{ await api.setLine(lineEdit); toast('결재선을 저장했습니다.'); lineEdit = null; await refresh(true); }
+  catch(e){ toast(errMsg(e), true); }
+}
+
+/* ---------- 공유폴더 보관함: 결재서 + 첨부를 한 PDF로 ---------- */
+const madePdf = new Set();
+const mergedName = d => safeName(`${d.client}_${d.title}`) + '.pdf';
+function saveBlob(blob, name){
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+async function buildMergedPdf(d, step){
+  await loadLib('pdf');
+  const { PDFDocument } = window.PDFLib;
+  const out = await PDFDocument.create();
+  const add = async (bytes, label) => {
+    let src;
+    try{ src = await PDFDocument.load(bytes, { ignoreEncryption:true }); }
+    catch(e){ throw new Error(`${label}: PDF를 읽지 못했습니다. (손상되었거나 암호가 걸린 파일)`); }
+    (await out.copyPages(src, src.getPageIndices())).forEach(p => out.addPage(p));
+  };
+  step('결재서 만드는 중');
+  await add(await (await htmlToPdf(reportHtml(d, 'cover'), true)).arrayBuffer(), '결재서 표지');
+  await add(await (await htmlToPdf(reportHtml(d, 'log'))).arrayBuffer(), '결재 이력');
+  for(const c of CATS){
+    for(const f of (d.files || []).filter(f => catOf(f) === c.k)){
+      step(`${c.label} 합치는 중`);
+      let blob = await api.fileBlob(f);
+      if(blob.size !== f.size) throw new Error(`${f.name}: 파일 크기가 맞지 않습니다.`);
+      if(f.sha256){ const h = await sha256(blob); if(h && h !== f.sha256) throw new Error(`${f.name}: 파일이 바뀌었습니다(해시 불일치).`); }
+      if(!isPdf(f) && isImg(f)) blob = await imageToPdf(new File([blob], f.name, { type:f.type }));
+      await add(await blob.arrayBuffer(), f.name);
+    }
+  }
+  out.setTitle(d.title); out.setAuthor(ORG_NAME);
+  return new Blob([await out.save()], { type:'application/pdf' });
+}
+async function makePdf(id, btn){
+  const d = docs.find(x => x.id === id); if(!d) return;
+  const label = btn.textContent; btn.disabled = true;
+  try{
+    const blob = await buildMergedPdf(d, m => btn.textContent = m + '…');
+    saveBlob(blob, mergedName(d)); madePdf.add(id);
+    toast(`${mergedName(d)} (${fmtSize(blob.size)})을 내려받았습니다. 공유폴더에 올려주세요.`);
+  }catch(e){ console.error(e); toast(errMsg(e), true); }
+  btn.disabled = false; btn.textContent = label;
+}
+async function markUploaded(id){
+  const d = docs.find(x => x.id === id); if(!d) return;
+  // 합친 PDF를 이 화면에서 내려받기 전에는 첨부파일을 지울 수 없게 막음 (파일 분실 방지)
+  if(!madePdf.has(id)) return toast('먼저 「PDF 만들기」로 합친 PDF를 내려받으세요. PDF를 받기 전에는 업로드 완료 처리를 할 수 없습니다.', true);
+  const msg = `[${mergedName(d)}]을 세무법인 공유폴더에 올리고, 공유폴더에서 열리는 것까지 확인하셨나요?\n완료하면 이 사이트에 저장된 첨부파일은 지워지고 결재 기록만 남습니다. 되돌릴 수 없습니다.`;
+  if(!(await ask(msg, '업로드 완료', true))) return;
+  try{
+    const files = d.files || [];
+    await api.mutateDoc(id, x => {
+      if(x.status !== 'approved') throw new Error('결재완료 상태인 문서만 처리할 수 있습니다.');
+      x.archived = { at:Date.now(), by:me.name, fileName:mergedName(x), files:(x.files||[]).map(f => ({ name:f.name, size:f.size, cat:catOf(f), sha256:f.sha256||'' })) };
+      x.prevStatus = x.status; x.status = 'archived'; x.files = [];
+      x.history.push({ at:Date.now(), uid:me.uid, name:me.name, action:'공유폴더 업로드', comment:mergedName(x) });
+      return x;
+    });
+    const fails = await api.deleteFiles(files);
+    toast(fails.length ? `완료 처리했지만 첨부 ${fails.length}개를 지우지 못했습니다. 관리자에게 알려주세요.` : '업로드 완료로 처리했습니다.', !!fails.length);
+    await refresh(true);
+  }catch(e){ console.error(e); toast(errMsg(e), true); }
+}
+function viewArchive(){
+  const q = filt.q.trim().toLowerCase();
+  const match = d => (!q || [d.title,d.client,d.docNo,d.drafterName,d.period].join(' ').toLowerCase().includes(q)) && (!filt.type || d.taxType === filt.type);
+  const ready = docs.filter(d => d.status === 'approved' && (isMgr(me) || d.drafterUid === me.uid) && match(d))
+                    .sort((a,b) => (b.completedAt||0) - (a.completedAt||0));
+  const arch = docs.filter(d => d.status === 'archived' && match(d)).sort((a,b) => (b.archived?.at||0) - (a.archived?.at||0));
+  const cnt = d => CATS.map(c => `${c.label} ${(d.files||[]).filter(f => catOf(f) === c.k).length}`).join(' · ');
+  return `
+  <div class="note" style="margin-bottom:16px">
+    결재가 끝난 신고서를 <b>결재서 → 신고서 → 홈택스자료 → 기타서류</b> 순서로 <b>한 PDF 파일</b>로 만들어 드립니다.<br>
+    ① <b>PDF 만들기</b>로 내려받고 → ② 세무법인 <b>공유폴더에 직접 올린 뒤</b> → ③ <b>업로드 완료</b>를 눌러주세요.
+    완료하면 이 사이트의 첨부파일은 지워지고(무료 저장공간 확보) 결재 기록만 남습니다.
+  </div>
+  <div class="panel"><div class="panel-h">
+    <h3>공유폴더에 올릴 문서 <span class="muted" style="font-weight:500;font-size:13px">${isMgr(me) ? '(전체 결재완료)' : '(내가 올린 결재완료)'}</span></h3>
+    <div class="filters">
+      <input id="fq" placeholder="거래처·제목 검색" value="${esc(filt.q)}">
+      <select id="ft"><option value="">세목 전체</option>${TAX_TYPES.map(t => `<option ${filt.type===t?'selected':''}>${t}</option>`).join('')}</select>
+    </div></div>
+    ${ready.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>거래처</th><th>제목</th><th>유형</th><th>결재완료</th><th>첨부</th><th></th></tr></thead><tbody>
+      ${ready.map(d => `<tr class="row" data-open="${d.id}">
+        <td class="nowrap title">${esc(d.client)}</td>
+        <td class="tcell"><div class="title">${esc(d.title)}</div><div class="muted" style="font-size:12px">${esc(mergedName(d))}</div></td>
+        <td class="nowrap">${esc(d.kind||'')}</td><td class="nowrap">${fmtDate(d.completedAt)}</td>
+        <td class="nowrap muted" style="font-size:12.5px">${cnt(d)}</td>
+        <td class="nowrap" data-stop><button class="btn sm primary" data-mkpdf="${d.id}">PDF 만들기</button> <button class="btn sm" data-uploaded="${d.id}">업로드 완료</button></td>
+      </tr>`).join('')}
+    </tbody></table></div>` : `<div class="empty">공유폴더에 올릴 결재완료 문서가 없습니다.</div>`}
+  </div>
+  <div class="panel"><div class="panel-h"><h3>업로드 완료 <span class="muted" style="font-weight:500;font-size:13px">${arch.length}건</span></h3></div>
+    ${arch.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>거래처</th><th>공유폴더에 올린 파일</th><th>세목</th><th>처리일</th><th>처리자</th></tr></thead><tbody>
+      ${arch.map(d => `<tr class="row" data-open="${d.id}"><td class="nowrap title">${esc(d.client)}</td><td class="tcell">${esc(d.archived?.fileName || d.title)}</td>
+        <td class="nowrap">${esc(d.taxType)}</td><td class="nowrap">${fmtDate(d.archived?.at)}</td><td class="nowrap">${esc(d.archived?.by||'')}</td></tr>`).join('')}
+    </tbody></table></div>` : `<div class="empty">아직 업로드 완료한 문서가 없습니다.</div>`}
+  </div>`;
+}
+
+/* ---------- 구성원 관리 (관리자) ---------- */
+const memQ = { q:'' };
+function viewMembers(){
+  const teams = [...new Set(users.map(u => u.team).filter(Boolean))].sort();
+  const q = memQ.q.trim().toLowerCase();
+  const list = users.filter(u => !q || [u.name,u.email,u.team].join(' ').toLowerCase().includes(q))
+    .sort((a,b) => (b.active!==false) - (a.active!==false) || Object.keys(ROLES).indexOf(a.role) - Object.keys(ROLES).indexOf(b.role) || (a.team||'').localeCompare(b.team||'') || (a.name||'').localeCompare(b.name||''));
+  const activeCnt = users.filter(u => u.active !== false).length;
+  const roleOpts = sel => Object.entries(ROLES).map(([k,v]) => `<option value="${k}" ${sel===k?'selected':''}>${v}</option>`).join('');
+  return `
+  <datalist id="teamList">${teams.map(t => `<option value="${esc(t)}">`).join('')}</datalist>
+  <div class="panel"><div class="panel-h"><h3>구성원 추가</h3><span class="muted">여기 등록된 Google 계정만 로그인할 수 있습니다.</span></div><div class="panel-b">
+    <div class="mem-add">
+      <div class="field"><label>Google 이메일 <span class="req">*</span></label><input id="mEmail" type="email" placeholder="name@gmail.com"></div>
+      <div class="field"><label>이름 <span class="req">*</span></label><input id="mName" placeholder="홍길동"></div>
+      <div class="field"><label>권한</label><select id="mRole">${roleOpts('staff')}</select></div>
+      <div class="field"><label>소속</label><input id="mTeam" list="teamList" placeholder="예: 세무1팀"></div>
+      <button class="btn primary" id="mAdd" style="align-self:end;margin-bottom:14px">추가</button>
+    </div>
+  </div></div>
+
+  <div class="panel"><div class="panel-h">
+    <h3>구성원 ${activeCnt}명 <span class="muted" style="font-weight:500;font-size:13px">(사용중지 ${users.length - activeCnt}명)</span></h3>
+    <div class="filters"><input id="mq" placeholder="이름·이메일·소속 검색" value="${esc(memQ.q)}"></div>
+  </div>
+  <div class="tbl-wrap"><table class="tbl"><thead><tr><th>이름</th><th>Google 이메일</th><th>권한</th><th>소속</th><th>상태</th><th>최근 로그인</th><th></th></tr></thead><tbody>
+  ${list.map(u => { const self = u.uid === me.uid; return `<tr class="${u.active===false?'off':''}">
+    <td><input class="mi" data-mname="${esc(u.uid)}" value="${esc(u.name||'')}" style="width:96px"></td>
+    <td class="muted">${esc(u.email||'')}${self?' <span class="chip pending">나</span>':''}</td>
+    <td><select class="mi" data-mrole="${esc(u.uid)}" ${self?'disabled title="본인 권한은 바꿀 수 없습니다"':''}>${roleOpts(u.role)}</select></td>
+    <td><input class="mi" data-mteam="${esc(u.uid)}" list="teamList" value="${esc(u.team||'')}" placeholder="소속" style="width:110px"></td>
+    <td><label class="sw"><input type="checkbox" data-mactive="${esc(u.uid)}" ${u.active!==false?'checked':''} ${self?'disabled':''}><span>${u.active!==false?'사용':'중지'}</span></label></td>
+    <td class="muted nowrap">${u.lastLoginAt ? fmtDT(u.lastLoginAt) : '로그인 전'}</td>
+    <td class="nowrap"><button class="btn sm primary" data-msave="${esc(u.uid)}">저장</button> ${self?'':`<button class="btn sm danger" data-mdel="${esc(u.uid)}">삭제</button>`}</td>
+  </tr>`; }).join('')}
+  </tbody></table></div></div>
+  <div class="note">· <b>관리자·팀장</b>: 모든 문서 열람, 결재·전결, 결재선 설정, 공유폴더 보관, 구성원 관리 (두 권한은 같고, 이름만 구분됩니다)<br>· <b>팀원</b>: 결재 올리기, 내 문서 확인, 공유폴더 보관함 열람<br>· <b>소속</b>은 결재란 머리글에 표시됩니다.<br>· 퇴사자는 <b>사용중지</b>하면 바로 로그인이 막히고, 지난 결재 기록의 이름은 그대로 남습니다.</div>`;
+}
+function adminCountAfter(uid, role, active){
+  return users.filter(u => u.uid === uid ? (isMgr({ role }) && active) : (isMgr(u) && u.active !== false)).length;
+}
+async function addMember(){
+  const email = $('#mEmail').value.trim().toLowerCase(), name = $('#mName').value.trim();
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return toast('Google 이메일을 정확히 입력하세요.', true);
+  if(!name) return toast('이름을 입력하세요.', true);
+  if(users.some(u => (u.email||'').toLowerCase() === email)) return toast('이미 등록된 이메일입니다.', true);
+  try{
+    await api.addMember({ email, name, role:$('#mRole').value, team:$('#mTeam').value.trim(), active:true, addedAt:Date.now(), addedBy:me.email || me.name });
+    toast(`${name}님을 등록했습니다.`); await refresh(true);
+  }catch(e){ toast(errMsg(e), true); }
+}
+async function saveMember(uid){
+  const u = users.find(x => x.uid === uid); if(!u) return;
+  const data = { name: $(`[data-mname="${CSS.escape(uid)}"]`).value.trim(), team: $(`[data-mteam="${CSS.escape(uid)}"]`).value.trim() };
+  const r = $(`[data-mrole="${CSS.escape(uid)}"]`), a = $(`[data-mactive="${CSS.escape(uid)}"]`);
+  if(!r.disabled) data.role = r.value;
+  if(!a.disabled) data.active = a.checked;
+  if(!data.name) return toast('이름을 입력하세요.', true);
+  if(adminCountAfter(uid, data.role ?? u.role, data.active ?? (u.active !== false)) < 1) return toast('관리자·팀장이 최소 1명 있어야 합니다.', true);
+  try{ await api.updateUser(uid, data); toast('저장했습니다.'); await refresh(true); }catch(e){ toast(errMsg(e), true); }
+}
+async function deleteMember(uid){
+  const u = users.find(x => x.uid === uid); if(!u) return;
+  if(adminCountAfter(uid, 'x', false) < 1) return toast('관리자·팀장이 최소 1명 있어야 합니다.', true);
+  if(!(await ask(`${u.name}(${u.email}) 님을 삭제할까요?\n퇴사자라면 삭제보다 '사용중지'를 권합니다. 결재선 선택 목록에서 이름을 찾을 수 있게 남겨두기 때문입니다.`, '삭제', true))) return;
+  try{ await api.deleteMember(uid); toast('삭제했습니다.'); await refresh(true); }catch(e){ toast(errMsg(e), true); }
+}
+
+/* =====================================================================
+   5) 이벤트 & 시작
+   ===================================================================== */
+document.addEventListener('click', async e => {
+  const t = e.target.closest('button, tr, input');
+  if(!t) return;
+  if(t.dataset.go){ go(t.dataset.go); return; }
+  if(t.dataset.statsu !== undefined){ statsF.uid = statsF.uid === t.dataset.statsu ? '' : t.dataset.statsu; render(); return; }
+  if(t.id === 'sCsv') return statsCsv();
+  if(t.dataset.mkpdf) return makePdf(t.dataset.mkpdf, t);
+  if(t.dataset.uploaded) return markUploaded(t.dataset.uploaded);
+  if(e.target.closest('[data-stop]')) return;
+  if(t.matches('tr[data-open]')){ openDoc(t.dataset.open); return; }
+  if(t.id === 'batchBtn') return batchApprove();
+  if(t.id === 'lAdd'){ const v = $('#lSel').value; if(v){ lineEdit.push(v); render(); } return; }
+  if(t.id === 'lSave') return saveLine();
+  if(t.id === 'lReset'){ lineEdit = null; render(); return; }
+  if(t.dataset.lup){ const i = +t.dataset.lup; [lineEdit[i-1], lineEdit[i]] = [lineEdit[i], lineEdit[i-1]]; render(); return; }
+  if(t.dataset.ldown){ const i = +t.dataset.ldown; [lineEdit[i+1], lineEdit[i]] = [lineEdit[i], lineEdit[i+1]]; render(); return; }
+  if(t.dataset.ldel){ lineEdit.splice(+t.dataset.ldel, 1); render(); return; }
+  if(t.dataset.dtab){ readDraftInputs(); draft.tab = t.dataset.dtab; render(); return; }
+  if(t.dataset.fDel){ readDraftInputs(); draft.files.splice(+t.dataset.fDel, 1); render(); return; }
+  if(t.id === 'mAdd') return addMember();
+  if(t.dataset.msave) return saveMember(t.dataset.msave);
+  if(t.dataset.mdel) return deleteMember(t.dataset.mdel);
+});
+document.addEventListener('change', e => {
+  const t = e.target;
+  if(t.classList.contains('chk')){ t.checked ? selected.add(t.dataset.id) : selected.delete(t.dataset.id); render(); }
+  else if(t.id === 'chkAll'){ docs.filter(d => LISTS[view].fn(d) && myTurn(d)).forEach(d => t.checked ? selected.add(d.id) : selected.delete(d.id)); render(); }
+  else if(t.id === 'ft'){ filt.type = t.value; render(); }
+  else if(t.id === 'sY'){ statsF.y = t.value; render(); }
+  else if(t.id === 'sM'){ statsF.m = t.value; render(); }
+  else if(t.id === 'sT'){ statsF.team = t.value; statsF.uid = ''; render(); }
+  else if(t.dataset.mactive){ t.nextElementSibling.textContent = t.checked ? '사용' : '중지'; }
+});
+document.addEventListener('input', e => {
+  if(e.target.id === 'mq'){ memQ.q = e.target.value; const pos = e.target.selectionStart; render(); const el = $('#mq'); el.focus(); el.setSelectionRange(pos,pos); return; }
+  if(e.target.id === 'fq'){ filt.q = e.target.value; const pos = e.target.selectionStart; render(); const el = $('#fq'); el.focus(); el.setSelectionRange(pos,pos); }
+});
+document.addEventListener('keydown', e => { if(e.key === 'Escape' && $('#modalRoot').innerHTML) $('#modalRoot').innerHTML = ''; });
+$('#refreshBtn').onclick = () => refresh();
+$('#logoutBtn').onclick = () => api.signOut();
+
+const G_ICON = `<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.6-.4-3.9z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/></svg>`;
+function renderLogin(){
+  const box = $('#loginBody');
+  const denied = api.denied ? `<div class="deny"><b>승인되지 않은 계정입니다.</b><br>${esc(api.denied)}<br>관리자에게 이 이메일을 구성원으로 등록해 달라고 요청하세요.</div>` : '';
+  const gbtn = `<button class="gbtn" id="gLogin">${G_ICON}<span>Google 계정으로 로그인</span></button>`;
+  if(api.demo){
+    box.innerHTML = `${denied}
+      <div class="demo-banner"><b>데모 모드</b> — 실제로는 Google 창이 뜹니다. 여기서는 이메일을 넣어 승인 여부를 시험해 보세요. (예: park.tax@gmail.com, 미등록 예: hong@gmail.com)</div>
+      <div class="field"><label>Google 이메일 (데모)</label><input id="demoEmail" type="email" placeholder="name@gmail.com"></div>
+      ${gbtn}
+      <div class="or">또는 등록된 구성원으로 바로 들어가기</div>
+      <div class="demo-users">${api.demoUsers().map(u => `<button class="demo-user" data-demo="${u.uid}"><span><b>${esc(u.name)}</b> <span class="muted">${esc(u.team)}</span></span><span class="chip pending">${ROLES[u.role]}</span></button>`).join('')}</div>
+      <p style="text-align:center;margin:16px 0 0"><button class="link" id="demoReset">데모 데이터 초기화</button></p>`;
+    $$('[data-demo]').forEach(b => b.onclick = () => api.demoLogin(b.dataset.demo));
+    $('#gLogin').onclick = () => { const v = $('#demoEmail').value.trim(); if(!v) return toast('이메일을 입력하세요.', true); api.googleLogin(v); };
+    $('#demoEmail').addEventListener('keydown', e => { if(e.key === 'Enter') $('#gLogin').click(); });
+    $('#demoReset').onclick = async () => { if(await ask('데모 데이터를 처음 상태로 되돌릴까요?', '초기화', true)) api.reset(); };
+    return;
+  }
+  box.innerHTML = `${denied}${gbtn}<p class="muted" style="font-size:13px;line-height:1.6;margin:16px 0 0">관리자가 등록한 Google 계정만 들어올 수 있습니다. 처음 쓰신다면 관리자에게 사용할 Gmail 주소를 알려주세요.</p>`;
+  $('#gLogin').onclick = async () => {
+    const b = $('#gLogin'); b.disabled = true;
+    try{ await api.googleLogin(); }catch(e){ toast(errMsg(e), true); }
+    b.disabled = false;
+  };
+}
+
+async function start(){
+  $('#orgName').textContent = ORG_NAME; $$('.orgName').forEach(e => e.textContent = ORG_NAME);
+  try{ api = DEMO ? makeDemoApi() : await makeFirebaseApi(); }
+  catch(e){ console.error(e); document.body.innerHTML = `<p style="padding:30px">Firebase를 불러오지 못했습니다: ${esc(errMsg(e))}</p>`; return; }
+  $('#demoStrip').hidden = !api.demo;
+  api.onUser(async u => {
+    me = u; stopWatch();
+    if(!u){ $('#app').hidden = true; $('#login').hidden = false; $('#modalRoot').innerHTML = ''; renderLogin(); return; }
+    if(!api.demo) api.denied = null;
+    $('#login').hidden = true; $('#app').hidden = false;
+    view = 'dashboard'; draft = null;
+    await refresh(true);
+    startWatch();
+  });
+}
+start();
+</script>
+</body>
+</html>
